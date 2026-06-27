@@ -1,0 +1,1041 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>InfiniteForm.exe</title>
+  <style>
+    :root {
+      --bg: #008080;
+      --face: #c0c0c0;
+      --light: #ffffff;
+      --mid: #dfdfdf;
+      --dark: #808080;
+      --black: #000000;
+      --blue: #000080;
+      --blue2: #1084d0;
+      --red: #b00000;
+      --green: #006b2d;
+      --font: "MS Sans Serif", Tahoma, Geneva, Verdana, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 8px 8px, rgba(255,255,255,.10) 1px, transparent 1px) 0 0 / 16px 16px,
+        var(--bg);
+      font-family: var(--font);
+      color: var(--black);
+      overflow: hidden;
+    }
+
+    .desktop-note {
+      position: fixed;
+      top: 18px;
+      left: 18px;
+      color: white;
+      text-shadow: 1px 1px 0 #003f3f;
+      font-size: 12px;
+      line-height: 1.4;
+      width: 120px;
+      user-select: none;
+    }
+
+    .desktop-icon {
+      width: 54px;
+      height: 54px;
+      margin-bottom: 5px;
+      background: var(--face);
+      border: 2px solid;
+      border-color: var(--light) var(--dark) var(--dark) var(--light);
+      display: grid;
+      place-items: center;
+      font-size: 26px;
+      color: var(--blue);
+    }
+
+    .window {
+      width: min(920px, calc(100vw - 28px));
+      height: min(760px, calc(100vh - 74px));
+      margin: 14px auto 0;
+      background: var(--face);
+      border: 2px solid;
+      border-color: var(--light) var(--black) var(--black) var(--light);
+      box-shadow: 2px 2px 0 rgba(0,0,0,.35);
+      display: grid;
+      grid-template-rows: auto auto 1fr auto;
+    }
+
+    .titlebar {
+      height: 24px;
+      margin: 2px;
+      background: linear-gradient(90deg, var(--blue), var(--blue2));
+      color: white;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 3px 2px 6px;
+      font-weight: bold;
+      font-size: 12px;
+      letter-spacing: .1px;
+    }
+
+    .titlebar .title { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+
+    .tiny-icon {
+      width: 14px;
+      height: 14px;
+      background: var(--face);
+      border: 1px solid var(--light);
+      box-shadow: inset -1px -1px 0 var(--dark);
+      color: var(--blue);
+      display: inline-grid;
+      place-items: center;
+      font-size: 10px;
+      line-height: 1;
+    }
+
+    .controls { display: flex; gap: 2px; }
+
+    button, .button {
+      font-family: var(--font);
+      font-size: 12px;
+      background: var(--face);
+      border: 2px solid;
+      border-color: var(--light) var(--black) var(--black) var(--light);
+      padding: 3px 9px;
+      min-height: 24px;
+      color: var(--black);
+    }
+
+    button:active, .button:active {
+      border-color: var(--black) var(--light) var(--light) var(--black);
+      padding: 4px 8px 2px 10px;
+    }
+
+    button[disabled] { color: var(--dark); text-shadow: 1px 1px 0 var(--light); }
+
+    .window-button {
+      width: 18px;
+      height: 18px;
+      min-height: 18px;
+      padding: 0;
+      font-weight: bold;
+      line-height: 10px;
+    }
+
+    .menubar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 3px 8px 4px;
+      font-size: 12px;
+      border-bottom: 1px solid var(--dark);
+      box-shadow: 0 1px 0 var(--light);
+    }
+
+    .menubar span::first-letter { text-decoration: underline; }
+
+    .content {
+      margin: 8px;
+      background: var(--mid);
+      border: 2px solid;
+      border-color: var(--dark) var(--light) var(--light) var(--dark);
+      overflow-y: auto;
+      padding: 10px;
+      scroll-behavior: smooth;
+    }
+
+    .panel {
+      background: var(--face);
+      border: 2px solid;
+      border-color: var(--light) var(--dark) var(--dark) var(--light);
+      padding: 10px;
+    }
+
+    h1, h2, h3, p { margin-top: 0; }
+    h1 { font-size: 18px; margin-bottom: 8px; }
+    h2 { font-size: 14px; margin-bottom: 8px; }
+    p, li { font-size: 12px; line-height: 1.45; }
+
+    .warning {
+      background: #ffffd7;
+      border: 1px solid #8a8100;
+      padding: 8px;
+      margin-top: 8px;
+      font-size: 12px;
+    }
+
+    .seed-grid, .question-list { display: grid; gap: 8px; }
+
+    .section-banner {
+      grid-column: 1 / -1;
+      background: linear-gradient(90deg, var(--blue), var(--blue2));
+      color: white;
+      font-weight: bold;
+      font-size: 12px;
+      padding: 4px 8px;
+      margin-top: 10px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sub-banner {
+      grid-column: 1 / -1;
+      background: var(--face);
+      color: var(--blue);
+      font-weight: bold;
+      font-size: 12px;
+      padding: 4px 8px;
+      margin-top: 6px;
+      border: 2px solid;
+      border-color: var(--light) var(--dark) var(--dark) var(--light);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .field-card {
+      background: var(--face);
+      border: 2px solid;
+      border-color: var(--light) var(--dark) var(--dark) var(--light);
+      padding: 10px;
+      position: relative;
+    }
+
+    .field-card.generated { animation: bootIn .22s steps(2, end); }
+    .field-card.conditional { border-left: 4px solid var(--blue); }
+
+    @keyframes bootIn {
+      0% { opacity: .35; transform: translateY(6px); }
+      100% { opacity: 1; transform: translateY(0); }
+    }
+
+    .field-card.invalid { outline: 1px dashed var(--red); outline-offset: -5px; }
+    .field-card.required .field-title::after { content: " *"; color: var(--red); }
+
+    .field-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+
+    .field-title { font-size: 13px; font-weight: bold; line-height: 1.35; }
+
+    label { cursor: default; }
+
+    .radio-group, .checkbox-group { display: flex; flex-direction: column; gap: 4px; }
+    .radio-group label, .checkbox-group label { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+
+    input, select, textarea {
+      width: 100%;
+      font-family: var(--font);
+      font-size: 12px;
+      background: white;
+      border: 2px solid;
+      border-color: var(--dark) var(--light) var(--light) var(--dark);
+      padding: 5px;
+      border-radius: 0;
+      color: black;
+    }
+
+    input[type="checkbox"], input[type="radio"] { width: auto; accent-color: var(--blue); }
+    textarea { min-height: 60px; resize: vertical; }
+
+    .help { font-size: 11px; color: #333; margin-bottom: 6px; }
+
+    .validity { margin-top: 5px; font-size: 11px; min-height: 14px; color: var(--red); }
+    .validity.ok { color: var(--green); }
+
+    .statusbar {
+      margin: 0 2px 2px;
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: 2px;
+      font-size: 11px;
+    }
+
+    .status-cell {
+      border: 1px solid;
+      border-color: var(--dark) var(--light) var(--light) var(--dark);
+      padding: 3px 6px;
+      min-height: 20px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    .progress-shell {
+      width: 130px;
+      height: 14px;
+      background: white;
+      border: 2px solid;
+      border-color: var(--dark) var(--light) var(--light) var(--dark);
+      display: inline-block;
+      vertical-align: middle;
+      position: relative;
+      top: 2px;
+      margin-left: 5px;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 37%;
+      background: repeating-linear-gradient(90deg, var(--blue) 0 8px, transparent 8px 10px);
+    }
+
+    .sentinel {
+      display: grid;
+      place-items: center;
+      min-height: 90px;
+      color: #333;
+      text-align: center;
+      font-size: 12px;
+      border: 1px dashed var(--dark);
+      background: rgba(255,255,255,.35);
+      margin-top: 10px;
+      padding: 14px;
+    }
+
+    .mini-dialog {
+      position: fixed;
+      right: 22px;
+      bottom: 48px;
+      width: min(340px, calc(100vw - 44px));
+      background: var(--face);
+      border: 2px solid;
+      border-color: var(--light) var(--black) var(--black) var(--light);
+      box-shadow: 2px 2px 0 rgba(0,0,0,.35);
+      display: none;
+      z-index: 4;
+    }
+
+    .mini-dialog.active { display: block; }
+    .mini-dialog .body { padding: 12px; font-size: 12px; line-height: 1.4; }
+    .mini-dialog .actions { text-align: right; padding: 0 12px 12px; }
+
+    .taskbar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 34px;
+      background: var(--face);
+      border-top: 2px solid var(--light);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 6px;
+      box-shadow: 0 -1px 0 var(--dark);
+    }
+
+    .start { font-weight: bold; min-width: 72px; }
+
+    .task {
+      min-width: 170px;
+      border: 2px solid;
+      border-color: var(--dark) var(--light) var(--light) var(--dark);
+      padding: 4px 8px;
+      font-size: 12px;
+      background: #d0d0d0;
+    }
+
+    .clock {
+      margin-left: auto;
+      border: 1px solid;
+      border-color: var(--dark) var(--light) var(--light) var(--dark);
+      padding: 5px 8px;
+      font-size: 12px;
+    }
+
+    @media (max-width: 720px) {
+      body { overflow: auto; }
+      .window { height: calc(100vh - 52px); margin: 8px auto 0; }
+      .desktop-note { display: none; }
+      .statusbar { grid-template-columns: 1fr; }
+      .progress-shell { width: 90px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="desktop-note" aria-hidden="true">
+    <div class="desktop-icon">∞</div>
+    Infinite<br>Form<br>Shortcut
+  </div>
+
+  <main class="window" role="application" aria-label="InfiniteForm retro window">
+    <div class="titlebar">
+      <div class="title"><span class="tiny-icon">?</span> InfiniteForm.exe — Application Form</div>
+      <div class="controls" aria-label="Window controls">
+        <button class="window-button" type="button" aria-label="minimize">_</button>
+        <button class="window-button" type="button" aria-label="maximize">□</button>
+        <button class="window-button" id="closeBtn" type="button" aria-label="close">×</button>
+      </div>
+    </div>
+
+    <nav class="menubar" aria-label="Application menu">
+      <span>File</span><span>Edit</span><span>View</span><span>Help</span>
+      <button id="panicBtn" type="button">Stop loading</button>
+      <button type="button" disabled title="This form has no completion state.">Submit</button>
+    </nav>
+
+    <section class="content" id="content" tabindex="0">
+      <section class="panel">
+        <h1>Application Form</h1>
+        <p>Please complete all required fields, marked with an asterisk. Some answers reveal additional follow-up questions, and additional sections load automatically as you scroll.</p>
+        <div class="warning" id="discourageBox">This application has no defined end. Progress is not saved. You may close this window at any time.</div>
+      </section>
+
+      <section class="panel" style="margin-top:10px" aria-labelledby="seedTitle">
+        <h2 id="seedTitle">Section 1 — Applicant Information</h2>
+        <div class="seed-grid" id="seedGrid"></div>
+      </section>
+
+      <section class="panel" style="margin-top:10px" aria-labelledby="generatedTitle">
+        <h2 id="generatedTitle">Supplemental Information</h2>
+        <div class="question-list" id="questionList"></div>
+        <div class="sentinel" id="sentinel">
+          <div>Loading additional sections&hellip;</div>
+        </div>
+      </section>
+    </section>
+
+    <footer class="statusbar">
+      <div class="status-cell" id="statusText">Status: incomplete.</div>
+      <div class="status-cell">Fields: <span id="fieldCount">0</span></div>
+      <div class="status-cell">Progress <span class="progress-shell"><span class="progress-fill"></span></span> &infin;%</div>
+    </footer>
+  </main>
+
+  <section class="mini-dialog" id="dialog" role="dialog" aria-modal="false" aria-label="System notice">
+    <div class="titlebar"><div class="title"><span class="tiny-icon">!</span> Notice</div></div>
+    <div class="body" id="dialogText"></div>
+    <div class="actions"><button type="button" id="dialogOk">OK</button></div>
+  </section>
+
+  <footer class="taskbar" aria-label="Taskbar">
+    <button class="start" type="button">Start</button>
+    <div class="task">InfiniteForm.exe</div>
+    <div class="clock" id="clock">--:--</div>
+  </footer>
+
+  <script>
+    const content = document.getElementById('content');
+    const seedGrid = document.getElementById('seedGrid');
+    const questionList = document.getElementById('questionList');
+    const fieldCount = document.getElementById('fieldCount');
+    const statusText = document.getElementById('statusText');
+    const discourageBox = document.getElementById('discourageBox');
+    const sentinel = document.getElementById('sentinel');
+    const panicBtn = document.getElementById('panicBtn');
+    const closeBtn = document.getElementById('closeBtn');
+    const dialog = document.getElementById('dialog');
+    const dialogText = document.getElementById('dialogText');
+    const dialogOk = document.getElementById('dialogOk');
+
+    /* ----------------------------------------------------------------------
+       Reusable validators
+    ---------------------------------------------------------------------- */
+    const v = {
+      required: x => String(x).trim().length > 0,
+      name: x => x.trim().split(/\s+/).filter(Boolean).length >= 2,
+      email: x => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x.trim()),
+      phone: x => { const d = x.replace(/\D/g, ''); return d.length >= 7 && d.length <= 15; },
+      phoneOpt: x => x.trim() === '' || v.phone(x),
+      emailOpt: x => x.trim() === '' || v.email(x),
+      zip: x => /^[a-z0-9 -]{3,10}$/i.test(x.trim()),
+      pastDate: x => x !== '' && new Date(x) < new Date(),
+      anyDate: x => x !== '',
+      year: x => /^\d{4}$/.test(String(x)) && Number(x) >= 1900 && Number(x) <= new Date().getFullYear() + 1,
+      intRange: (min, max) => x => /^\d+$/.test(String(x)) && Number(x) >= min && Number(x) <= max,
+      chosen: x => x !== undefined && x !== '',
+      optional: () => true
+    };
+
+    /* ----------------------------------------------------------------------
+       Engine state.
+
+       Every rendered field is a "node". When a node receives a valid answer
+       it emits tags and may spawn follow-up nodes (inserted right after it).
+       Accumulated tags also drive a small set of cross-field global rules.
+       This keeps the questions realistic while the structure stays a graph,
+       not a flat list.
+    ---------------------------------------------------------------------- */
+    const responses = new Map();
+    const globalTags = new Set();
+    const spawnedSignatures = new Set();   // per-node branch de-dupe
+    let uid = 0;
+    let fieldTotal = 0;
+    let stopped = false;
+
+    function nid(key) { return `q.${key}.${++uid}`; }
+
+    function renderInput(field, value = '') {
+      if (field.type === 'select') {
+        return `<select id="${field.id}" data-node="${field.id}">${field.options.map(opt => `<option value="${opt}">${opt === '' ? '— select —' : opt}</option>`).join('')}</select>`;
+      }
+      if (field.type === 'radio') {
+        return `<div class="radio-group">${field.options.map((opt, i) => `<label><input type="radio" name="${field.id}" id="${field.id}-${i}" value="${opt}"> ${opt}</label>`).join('')}</div>`;
+      }
+      if (field.type === 'checkbox') {
+        return `<label><input id="${field.id}" type="checkbox"> ${field.checkboxLabel || 'Yes'}</label>`;
+      }
+      if (field.type === 'textarea') {
+        return `<textarea id="${field.id}" placeholder="${field.placeholder || ''}">${value}</textarea>`;
+      }
+      return `<input id="${field.id}" type="${field.type}" placeholder="${field.placeholder || ''}" value="${value}">`;
+    }
+
+    function cardFor(field) {
+      const div = document.createElement('article');
+      const classes = ['field-card', 'generated'];
+      if (field.required) classes.push('required');
+      if (field.conditional) classes.push('conditional');
+      div.className = classes.join(' ');
+      div.dataset.id = field.id;
+      const helpHtml = field.help ? `<div class="help">${field.help}</div>` : '';
+      div.innerHTML = `
+        <div class="field-head">
+          <label class="field-title" for="${field.id}">${field.label}</label>
+        </div>
+        ${helpHtml}
+        ${renderInput(field)}
+        <div class="validity" id="valid-${field.id}"></div>
+      `;
+      return div;
+    }
+
+    function attachValidation(field, card) {
+      const validity = card.querySelector(`#valid-${CSS.escape(field.id)}`);
+      const isRadio = field.type === 'radio';
+      const inputs = isRadio
+        ? [...card.querySelectorAll(`input[name="${field.id}"]`)]
+        : [card.querySelector(`#${CSS.escape(field.id)}`)];
+
+      const readValue = () => {
+        if (field.type === 'checkbox') return inputs[0].checked;
+        if (isRadio) { const p = inputs.find(i => i.checked); return p ? p.value : ''; }
+        return inputs[0].value;
+      };
+
+      const evaluate = () => {
+        const raw = readValue();
+        responses.set(field.id, raw);
+        const empty = (raw === '' || raw === false);
+        const ok = field.validate(raw, responses);
+        card.classList.toggle('invalid', !ok && field.required);
+        if (!ok && field.required) {
+          validity.textContent = field.invalid;
+          validity.classList.remove('ok');
+        } else if (ok && !empty) {
+          validity.textContent = 'Looks good';
+          validity.classList.add('ok');
+        } else {
+          validity.textContent = '';
+          validity.classList.remove('ok');
+        }
+        if (ok && !empty) handleAnswer(field, raw, card);
+        updateCounts();
+      };
+
+      inputs.forEach(input => {
+        input.addEventListener('input', evaluate);
+        input.addEventListener('change', evaluate);
+      });
+      responses.set(field.id, readValue());
+    }
+
+    /* ----------------------------------------------------------------------
+       Tag emission + spawning
+    ---------------------------------------------------------------------- */
+    function handleAnswer(field, value, card) {
+      if (field.emits) field.emits(value).forEach(t => globalTags.add(t));
+      if (field.branch) {
+        const key = field.branchKey ? field.branchKey(value) : String(value);
+        const sig = `${field.id}::${key}`;
+        if (key && !spawnedSignatures.has(sig)) {
+          spawnedSignatures.add(sig);
+          const group = field.branch(value);
+          if (group) insertAfter(card, group);
+        }
+      }
+      runGlobalRules();
+    }
+
+    // group = { subTitle?, title?, conditional?, fields:[def,...] }
+    function insertAfter(refEl, group) {
+      let anchor = refEl;
+      if (group.title) {
+        const b = document.createElement('div');
+        b.className = 'section-banner';
+        b.innerHTML = `<span class="tiny-icon">&#9635;</span> ${group.title}`;
+        anchor.after(b); anchor = b;
+      } else if (group.subTitle) {
+        const b = document.createElement('div');
+        b.className = 'sub-banner';
+        b.innerHTML = `<span class="tiny-icon">&#8627;</span> ${group.subTitle}`;
+        anchor.after(b); anchor = b;
+      }
+      (group.fields || []).forEach(def => {
+        const field = { ...def, id: nid(def.key || 'node'), conditional: group.conditional !== false };
+        const card = cardFor(field);
+        anchor.after(card); anchor = card;
+        attachValidation(field, card);
+        fieldTotal += 1;
+      });
+      updateCounts();
+      return anchor;
+    }
+
+    function appendGroup(container, group) {
+      if (group.title) {
+        const b = document.createElement('div');
+        b.className = 'section-banner';
+        b.innerHTML = `<span class="tiny-icon">&#9635;</span> ${group.title}`;
+        container.appendChild(b);
+      }
+      (group.fields || []).forEach(def => {
+        const field = { ...def, id: nid(def.key || 'node') };
+        const card = cardFor(field);
+        container.appendChild(card);
+        attachValidation(field, card);
+        fieldTotal += 1;
+      });
+      updateCounts();
+    }
+
+    /* ----------------------------------------------------------------------
+       Reusable realistic sub-sections (spawned by tags / answers)
+    ---------------------------------------------------------------------- */
+    function employmentDetails(value, who) {
+      const prefix = who ? `${who} — ` : '';
+      if (value === 'Employed full-time' || value === 'Employed part-time') {
+        return { subTitle: `${prefix}Employment Details`, fields: [
+          { label: 'Employer name', type: 'text', required: true, validate: v.required, invalid: 'Please enter the employer name.' },
+          { label: 'Job title', type: 'text', required: true, validate: v.required, invalid: 'Please enter the job title.' },
+          { label: 'Employment start date', type: 'date', required: true, validate: v.pastDate, invalid: 'Enter a valid date.' },
+          { label: 'Supervisor name (optional)', type: 'text', required: false, validate: v.optional, invalid: '' },
+          { label: 'Work phone (optional)', type: 'tel', required: false, validate: v.phoneOpt, invalid: 'Enter a valid phone number or leave blank.' },
+          { label: 'Gross annual income (USD)', type: 'number', required: true, validate: v.intRange(0, 100000000), invalid: 'Enter a whole, non-negative number.', emits: () => ['income'] }
+        ]};
+      }
+      if (value === 'Self-employed') {
+        return { subTitle: `${prefix}Self-Employment Details`, fields: [
+          { label: 'Business name', type: 'text', required: true, validate: v.required, invalid: 'Please enter the business name.' },
+          { label: 'Type of business', type: 'text', required: true, validate: v.required, invalid: 'Please describe the business.' },
+          { label: 'Years in operation', type: 'number', required: true, validate: v.intRange(0, 99), invalid: 'Enter a number from 0 to 99.' },
+          { label: 'Tax / EIN number (optional)', type: 'text', required: false, validate: v.optional, invalid: '' },
+          { label: 'Net annual income (USD)', type: 'number', required: true, validate: v.intRange(0, 100000000), invalid: 'Enter a whole, non-negative number.', emits: () => ['income'] }
+        ]};
+      }
+      if (value === 'Student') {
+        return { subTitle: `${prefix}Enrollment Details`, fields: [
+          { label: 'School / institution', type: 'text', required: true, validate: v.required, invalid: 'Please enter the institution name.' },
+          { label: 'Program / major', type: 'text', required: true, validate: v.required, invalid: 'Please enter your program or major.' },
+          { label: 'Enrollment status', type: 'select', required: true, options: ['', 'Full-time', 'Part-time'], validate: v.chosen, invalid: 'Please select an enrollment status.' },
+          { label: 'Expected graduation year', type: 'number', required: true, validate: v.year, invalid: 'Enter a valid year.' }
+        ]};
+      }
+      if (value === 'Unemployed') {
+        return { subTitle: `${prefix}Most Recent Employment`, fields: [
+          { label: 'Most recent employer', type: 'text', required: true, validate: v.required, invalid: 'Please enter the employer name.' },
+          { label: 'Most recent job title', type: 'text', required: true, validate: v.required, invalid: 'Please enter the job title.' },
+          { label: 'Date last employed', type: 'date', required: true, validate: v.pastDate, invalid: 'Enter a valid date.' },
+          { label: 'Reason employment ended', type: 'select', required: true, options: ['', 'Resignation', 'Layoff', 'Termination', 'Contract ended', 'Relocation', 'Other'], validate: v.chosen, invalid: 'Please select a reason.' },
+          { label: 'Currently receiving benefits?', type: 'select', required: true, options: ['', 'Yes', 'No'], validate: v.chosen, invalid: 'Please select an option.' }
+        ]};
+      }
+      if (value === 'Retired') {
+        return { subTitle: `${prefix}Retirement Details`, fields: [
+          { label: 'Former occupation', type: 'text', required: true, validate: v.required, invalid: 'Please enter your former occupation.' },
+          { label: 'Year retired', type: 'number', required: true, validate: v.year, invalid: 'Enter a valid year.' },
+          { label: 'Pension / benefit provider (optional)', type: 'text', required: false, validate: v.optional, invalid: '' }
+        ]};
+      }
+      return null;
+    }
+
+    function housingDetails(value) {
+      if (value === 'Own') {
+        return { subTitle: 'Mortgage Details', fields: [
+          { label: 'Mortgage lender', type: 'text', required: true, validate: v.required, invalid: 'Please enter the lender.' },
+          { label: 'Monthly mortgage payment (USD)', type: 'number', required: true, validate: v.intRange(0, 1000000), invalid: 'Enter a whole, non-negative number.' },
+          { label: 'Year purchased', type: 'number', required: true, validate: v.year, invalid: 'Enter a valid year.' }
+        ]};
+      }
+      if (value === 'Rent') {
+        return { subTitle: 'Rental Details', fields: [
+          { label: 'Landlord / property manager', type: 'text', required: true, validate: v.required, invalid: 'Please enter the landlord name.' },
+          { label: 'Monthly rent (USD)', type: 'number', required: true, validate: v.intRange(0, 1000000), invalid: 'Enter a whole, non-negative number.' },
+          { label: 'Lease end date (optional)', type: 'date', required: false, validate: v.optional, invalid: '' }
+        ]};
+      }
+      return null;
+    }
+
+    function previousAddress() {
+      return { subTitle: 'Previous Address', conditional: true, fields: [
+        { label: 'Street address', type: 'text', required: true, validate: v.required, invalid: 'Please enter the street address.' },
+        { label: 'City', type: 'text', required: true, validate: v.required, invalid: 'Please enter the city.' },
+        { label: 'State / Province', type: 'text', required: true, validate: v.required, invalid: 'Please enter the state or province.' },
+        { label: 'ZIP / Postal code', type: 'text', required: true, validate: v.zip, invalid: 'Enter a valid ZIP or postal code.' },
+        {
+          label: 'Years at this address', type: 'number', required: true, key: 'prevyears',
+          validate: v.intRange(0, 99), invalid: 'Enter a number from 0 to 99.',
+          // If you didn't live here long either, the form needs the one before it.
+          branchKey: val => Number(val) < 3 ? 'need_prior' : 'ok',
+          branch: val => Number(val) < 3 ? previousAddress() : null
+        }
+      ]};
+    }
+
+    function dependentSection(i) {
+      return { subTitle: `Dependent ${i}`, conditional: true, fields: [
+        { label: 'Full name', type: 'text', required: true, validate: v.name, invalid: 'Please enter the full name.' },
+        { label: 'Relationship', type: 'select', required: true, options: ['', 'Child', 'Spouse', 'Parent', 'Sibling', 'Other'], validate: v.chosen, invalid: 'Please select a relationship.' },
+        { label: 'Date of birth', type: 'date', required: true, validate: v.pastDate, invalid: 'Enter a valid date of birth.' },
+        { label: 'Lives at your address?', type: 'select', required: true, options: ['', 'Yes', 'No'], validate: v.chosen, invalid: 'Please select an option.' }
+      ]};
+    }
+
+    function citizenshipFollowup(value) {
+      if (value === 'Citizen') return null;
+      return { subTitle: 'Residency / Work Authorization', fields: [
+        { label: 'Visa / permit type', type: 'text', required: true, validate: v.required, invalid: 'Please enter your visa or permit type.' },
+        { label: 'Authorization expiration date', type: 'date', required: true, validate: v.anyDate, invalid: 'Enter a valid date.', emits: () => ['noncitizen'] },
+        { label: 'Country of citizenship', type: 'text', required: true, validate: v.required, invalid: 'Please enter your country of citizenship.' }
+      ]};
+    }
+
+    /* ----------------------------------------------------------------------
+       Section 1 seed schema (with branching)
+    ---------------------------------------------------------------------- */
+    const seedSchema = [
+      { id: 'applicant.fullname', label: 'Full legal name', type: 'text', required: true, placeholder: 'First Last', validate: v.name, invalid: 'Please enter your first and last name.' },
+      { id: 'applicant.dob', label: 'Date of birth', type: 'date', required: true, validate: v.pastDate, invalid: 'Please enter a valid date of birth.' },
+      { id: 'applicant.email', label: 'Email address', type: 'email', required: true, placeholder: 'name@example.com', validate: v.email, invalid: 'Please enter a valid email address.' },
+      { id: 'applicant.phone', label: 'Phone number', type: 'tel', required: true, placeholder: '(555) 123-4567', validate: v.phone, invalid: 'Please enter a valid phone number.' },
+      { id: 'applicant.street', label: 'Current street address', type: 'text', required: true, placeholder: '123 Main St', validate: v.required, invalid: 'Please enter your street address.' },
+      { id: 'applicant.city', label: 'City', type: 'text', required: true, placeholder: 'City', validate: v.required, invalid: 'Please enter your city.' },
+      { id: 'applicant.state', label: 'State / Province', type: 'text', required: true, placeholder: 'State / Province', validate: v.required, invalid: 'Please enter your state or province.' },
+      { id: 'applicant.zip', label: 'ZIP / Postal code', type: 'text', required: true, placeholder: '00000', validate: v.zip, invalid: 'Please enter a valid ZIP or postal code.' },
+      {
+        id: 'applicant.residence_years', label: 'Years at current address', type: 'number', required: true, placeholder: '0',
+        validate: v.intRange(0, 99), invalid: 'Enter a number from 0 to 99.',
+        help: 'If under 3 years, we will ask for your previous address.',
+        branchKey: val => Number(val) < 3 ? 'need_prev' : 'ok',
+        branch: val => Number(val) < 3 ? previousAddress() : null
+      },
+      {
+        id: 'applicant.housing', label: 'Do you own or rent your residence?', type: 'select', required: true,
+        options: ['', 'Own', 'Rent', 'Other'],
+        validate: v.chosen, invalid: 'Please select an option.',
+        emits: val => val === 'Own' ? ['homeowner'] : val === 'Rent' ? ['renter'] : [],
+        branchKey: val => val,
+        branch: val => housingDetails(val)
+      },
+      {
+        id: 'applicant.country', label: 'Country of residence', type: 'select', required: true,
+        options: ['', 'United States', 'Canada', 'United Kingdom', 'Australia', 'Germany', 'France', 'India', 'Japan', 'Other'],
+        validate: v.chosen, invalid: 'Please select your country.',
+        branchKey: val => val === 'United States' ? 'domestic' : 'foreign',
+        branch: val => val === 'United States' ? null : {
+          subTitle: 'Residency / Work Authorization',
+          fields: [
+            {
+              label: 'Citizenship status', type: 'select', required: true, key: 'citizenship',
+              options: ['', 'Citizen', 'Permanent resident', 'Visa holder', 'Other'],
+              validate: v.chosen, invalid: 'Please select your citizenship status.',
+              branchKey: cv => cv,
+              branch: cv => citizenshipFollowup(cv)
+            }
+          ]
+        }
+      },
+      { id: 'applicant.gender', label: 'Gender', type: 'select', required: false, options: ['', 'Female', 'Male', 'Non-binary', 'Prefer not to say'], validate: v.optional, invalid: '' },
+      {
+        id: 'applicant.marital', label: 'Marital status', type: 'select', required: false,
+        options: ['', 'Single', 'Married', 'Divorced', 'Widowed'],
+        validate: v.optional, invalid: '',
+        emits: val => val === 'Married' ? ['married'] : [],
+        branchKey: val => val,
+        branch: val => val === 'Married' ? {
+          subTitle: 'Spouse Information',
+          fields: [
+            { label: "Spouse's full name", type: 'text', required: true, validate: v.name, invalid: 'Please enter the full name.' },
+            { label: "Spouse's date of birth", type: 'date', required: true, validate: v.pastDate, invalid: 'Enter a valid date of birth.' },
+            {
+              label: "Spouse's employment status", type: 'select', required: true, key: 'spouse_emp',
+              options: ['', 'Employed full-time', 'Employed part-time', 'Self-employed', 'Student', 'Unemployed', 'Retired'],
+              validate: v.chosen, invalid: 'Please select an employment status.',
+              branchKey: ev => ev,
+              branch: ev => employmentDetails(ev, 'Spouse')
+            }
+          ]
+        } : null
+      },
+      {
+        id: 'applicant.employment', label: 'Employment status', type: 'select', required: true,
+        options: ['', 'Employed full-time', 'Employed part-time', 'Self-employed', 'Student', 'Unemployed', 'Retired'],
+        validate: v.chosen, invalid: 'Please select your employment status.',
+        emits: val => val === 'Self-employed' ? ['self_employed'] : [],
+        branchKey: val => val,
+        branch: val => employmentDetails(val, '')
+      },
+      {
+        // Spawns one sub-section per dependent; handled specially in renderSeed
+        // because it produces a variable number of grouped sections.
+        id: 'applicant.dependents', label: 'Number of dependents', type: 'number', required: true, placeholder: '0',
+        validate: v.intRange(0, 12), invalid: 'Enter a number from 0 to 12.'
+      }
+    ];
+
+    /* Dependents need multiple sub-sections, so handle that field specially. */
+    function spawnDependents(count, card) {
+      const n = Math.min(Number(count), 8);
+      let anchor = card;
+      for (let i = 1; i <= n; i++) {
+        anchor = insertAfter(anchor, dependentSection(i));
+      }
+    }
+
+    /* ----------------------------------------------------------------------
+       Global cross-field rules driven by accumulated tags
+    ---------------------------------------------------------------------- */
+    const globalSpawned = new Set();
+    function runGlobalRules() {
+      // Income + dependents -> a tax-related follow-up, asked once.
+      if (globalTags.has('income') && globalTags.has('has_dependents') && !globalSpawned.has('tax_dependents')) {
+        globalSpawned.add('tax_dependents');
+        appendGroup(questionList, { title: 'Tax Information', fields: [
+          { label: 'Do you claim your dependents on your tax return?', type: 'select', required: true, options: ['', 'Yes', 'No', 'Shared'], validate: v.chosen, invalid: 'Please select an option.' },
+          { label: 'Most recent tax filing year', type: 'number', required: true, validate: v.year, invalid: 'Enter a valid year.' }
+        ]});
+      }
+      // Non-citizen -> sponsorship question, asked once.
+      if (globalTags.has('noncitizen') && !globalSpawned.has('sponsor')) {
+        globalSpawned.add('sponsor');
+        appendGroup(questionList, { title: 'Sponsorship', fields: [
+          { label: 'Do you have a sponsor in this country?', type: 'select', required: true, options: ['', 'Yes', 'No'], validate: v.chosen, invalid: 'Please select an option.' },
+          { label: "Sponsor's full name (if applicable)", type: 'text', required: false, validate: v.optional, invalid: '' }
+        ]});
+      }
+    }
+
+    /* ----------------------------------------------------------------------
+       Backbone: realistic, repeatable sections that load forever on scroll
+    ---------------------------------------------------------------------- */
+    const backbone = [
+      { key: 'reference', title: n => `Professional Reference ${n}`, fields: [
+        { label: 'Reference full name', type: 'text', required: true, validate: v.name, invalid: 'Please enter the full name.' },
+        { label: 'Relationship', type: 'text', required: true, validate: v.required, invalid: 'Please describe your relationship.' },
+        { label: 'Company / organization (optional)', type: 'text', required: false, validate: v.optional, invalid: '' },
+        { label: 'Phone number', type: 'tel', required: true, validate: v.phone, invalid: 'Please enter a valid phone number.' },
+        { label: 'Email address (optional)', type: 'email', required: false, validate: v.emailOpt, invalid: 'Enter a valid email or leave blank.' },
+        {
+          label: 'May we contact this reference?', type: 'select', required: true, options: ['', 'Yes', 'No'],
+          validate: v.chosen, invalid: 'Please select an option.',
+          branchKey: val => val,
+          branch: val => val === 'No' ? { subTitle: 'Contact Restriction', conditional: true, fields: [
+            { label: 'Reason we may not contact this reference', type: 'textarea', required: true, validate: v.required, invalid: 'Please provide a reason.' }
+          ]} : null
+        }
+      ]},
+      { key: 'employment', title: n => `Employment History — Previous Employer ${n}`, fields: [
+        { label: 'Employer name', type: 'text', required: true, validate: v.required, invalid: 'Please enter the employer name.' },
+        { label: 'Job title', type: 'text', required: true, validate: v.required, invalid: 'Please enter your job title.' },
+        { label: 'Start date', type: 'date', required: true, validate: v.pastDate, invalid: 'Enter a valid start date.' },
+        { label: 'End date', type: 'date', required: true, validate: v.anyDate, invalid: 'Enter a valid end date.' },
+        { label: 'Supervisor name (optional)', type: 'text', required: false, validate: v.optional, invalid: '' },
+        {
+          label: 'Reason for leaving', type: 'select', required: true,
+          options: ['', 'Resignation', 'Layoff', 'Termination', 'Contract ended', 'Relocation', 'Other'],
+          validate: v.chosen, invalid: 'Please select a reason for leaving.',
+          branchKey: val => val,
+          branch: val => val === 'Other' ? { subTitle: 'Reason Detail', conditional: true, fields: [
+            { label: 'Please specify the reason for leaving', type: 'text', required: true, validate: v.required, invalid: 'Please specify a reason.' }
+          ]} : null
+        }
+      ]},
+      { key: 'address', title: n => `Address History — Previous Address ${n}`, fields: [
+        { label: 'Street address', type: 'text', required: true, validate: v.required, invalid: 'Please enter the street address.' },
+        { label: 'City', type: 'text', required: true, validate: v.required, invalid: 'Please enter the city.' },
+        { label: 'State / Province', type: 'text', required: true, validate: v.required, invalid: 'Please enter the state or province.' },
+        { label: 'ZIP / Postal code', type: 'text', required: true, validate: v.zip, invalid: 'Enter a valid ZIP or postal code.' },
+        { label: 'Date moved in', type: 'date', required: true, validate: v.pastDate, invalid: 'Enter a valid date.' },
+        { label: 'Date moved out', type: 'date', required: true, validate: v.anyDate, invalid: 'Enter a valid date.' }
+      ]},
+      { key: 'emergency', title: n => `Emergency Contact ${n}`, fields: [
+        { label: 'Contact full name', type: 'text', required: true, validate: v.name, invalid: 'Please enter the full name.' },
+        { label: 'Relationship', type: 'text', required: true, validate: v.required, invalid: 'Please describe your relationship.' },
+        { label: 'Primary phone', type: 'tel', required: true, validate: v.phone, invalid: 'Please enter a valid phone number.' },
+        { label: 'Alternate phone (optional)', type: 'tel', required: false, validate: v.phoneOpt, invalid: 'Enter a valid phone number or leave blank.' },
+        { label: 'Email address (optional)', type: 'email', required: false, validate: v.emailOpt, invalid: 'Enter a valid email or leave blank.' }
+      ]},
+      { key: 'education', title: n => `Education History ${n}`, fields: [
+        { label: 'Institution name', type: 'text', required: true, validate: v.required, invalid: 'Please enter the institution name.' },
+        { label: 'Degree / credential', type: 'select', required: true, options: ['', 'High school diploma', 'Associate degree', "Bachelor's degree", "Master's degree", 'Doctorate', 'Certificate', 'Other'], validate: v.chosen, invalid: 'Please select a degree or credential.' },
+        { label: 'Field of study (optional)', type: 'text', required: false, validate: v.optional, invalid: '' },
+        { label: 'Year completed', type: 'number', required: true, validate: v.year, invalid: 'Enter a valid year.' },
+        { label: 'Completed?', type: 'select', required: true, options: ['', 'Yes', 'No', 'In progress'], validate: v.chosen, invalid: 'Please select an option.' }
+      ]},
+      { key: 'insurance', title: n => `Insurance Policy ${n}`, fields: [
+        { label: 'Insurance provider', type: 'text', required: true, validate: v.required, invalid: 'Please enter the provider.' },
+        { label: 'Policy number', type: 'text', required: true, validate: v.required, invalid: 'Please enter the policy number.' },
+        { label: 'Policy type', type: 'select', required: true, options: ['', 'Health', 'Auto', 'Home', 'Life', 'Dental', 'Other'], validate: v.chosen, invalid: 'Please select a policy type.' },
+        { label: 'Coverage start date', type: 'date', required: true, validate: v.anyDate, invalid: 'Enter a valid date.' }
+      ]},
+      { key: 'vehicle', title: n => `Vehicle ${n}`, fields: [
+        { label: 'Make', type: 'text', required: true, validate: v.required, invalid: 'Please enter the vehicle make.' },
+        { label: 'Model', type: 'text', required: true, validate: v.required, invalid: 'Please enter the vehicle model.' },
+        { label: 'Year', type: 'number', required: true, validate: v.year, invalid: 'Enter a valid year.' },
+        { label: 'License plate (optional)', type: 'text', required: false, validate: v.optional, invalid: '' }
+      ]},
+      { key: 'financial', title: n => `Financial Account ${n}`, fields: [
+        { label: 'Financial institution', type: 'text', required: true, validate: v.required, invalid: 'Please enter the institution name.' },
+        { label: 'Account type', type: 'select', required: true, options: ['', 'Checking', 'Savings', 'Credit', 'Loan', 'Investment', 'Other'], validate: v.chosen, invalid: 'Please select an account type.' },
+        { label: 'Year opened', type: 'number', required: true, validate: v.year, invalid: 'Enter a valid year.' }
+      ]}
+    ];
+
+    let backbonePointer = 0;
+    const backboneCounts = {};
+
+    function renderNextBackbone() {
+      if (stopped) return;
+      const tmpl = backbone[backbonePointer % backbone.length];
+      backbonePointer += 1;
+      backboneCounts[tmpl.key] = (backboneCounts[tmpl.key] || 0) + 1;
+      appendGroup(questionList, { title: tmpl.title(backboneCounts[tmpl.key]), fields: tmpl.fields });
+    }
+
+    function topUp() {
+      let guard = 0;
+      while (!stopped && guard < 50) {
+        const room = content.scrollHeight - (content.scrollTop + content.clientHeight);
+        if (room > 160) break;
+        renderNextBackbone();
+        guard += 1;
+      }
+    }
+
+    /* ----------------------------------------------------------------------
+       Seed rendering
+    ---------------------------------------------------------------------- */
+    function renderSeed(field) {
+      const card = document.createElement('article');
+      const classes = ['field-card'];
+      if (field.required) classes.push('required');
+      card.className = classes.join(' ');
+      card.dataset.id = field.id;
+      const helpHtml = field.help ? `<div class="help">${field.help}</div>` : '';
+      card.innerHTML = `
+        <div class="field-head"><label class="field-title" for="${field.id}">${field.label}</label></div>
+        ${helpHtml}
+        ${renderInput(field)}
+        <div class="validity" id="valid-${field.id}"></div>
+      `;
+      seedGrid.appendChild(card);
+
+      // Special handling: dependents spawns multiple sections.
+      if (field.id === 'applicant.dependents') {
+        const wrapped = {
+          ...field,
+          branch: null,
+          branchKey: null
+        };
+        attachValidation(wrapped, card);
+        const input = card.querySelector(`#${CSS.escape(field.id)}`);
+        const handler = () => {
+          const val = input.value;
+          if (!/^\d+$/.test(val)) return;
+          if (Number(val) > 0) globalTags.add('has_dependents');
+          const sig = `${field.id}::deps_${Math.min(Number(val), 8)}`;
+          if (Number(val) > 0 && !spawnedSignatures.has(sig)) {
+            spawnedSignatures.add(sig);
+            spawnDependents(val, card);
+          }
+          runGlobalRules();
+        };
+        input.addEventListener('change', handler);
+        return;
+      }
+
+      attachValidation(field, card);
+    }
+
+    function initializeSeeds() {
+      seedSchema.forEach(renderSeed);
+      updateCounts();
+    }
+
+    /* ----------------------------------------------------------------------
+       Status + notices
+    ---------------------------------------------------------------------- */
+    const notices = [
+      'This application has no defined end. Progress is not saved. You may close this window at any time.',
+      'Some answers reveal additional follow-up questions.',
+      'Additional sections will continue to load as you scroll.',
+      'There is no submit step in this version of the form.',
+      'Required fields are marked with an asterisk.'
+    ];
+
+    function updateCounts() {
+      fieldCount.textContent = String(fieldTotal);
+      const invalid = document.querySelectorAll('.field-card.invalid').length;
+      statusText.textContent = `Status: incomplete. ${invalid} required field(s) need attention.`;
+      discourageBox.textContent = notices[backbonePointer % notices.length];
+    }
+
+    /* ----------------------------------------------------------------------
+       Infinite scroll triggers
+    ---------------------------------------------------------------------- */
+    function onScroll() {
+      if (stopped) return;
+      const nearBottom = content.scrollTop + content.clientHeight >= content.scrollHeight - 220;
+      if (nearBottom) { renderNextBackbone(); topUp(); }
+    }
+    content.addEventListener('scroll', onScroll, { passive: true });
+
+    const io = new IntersectionObserver(entries => {
+      if (stopped) return;
+      if (entries.some(e => e.isIntersecting)) { renderNextBackbone(); topUp(); }
+    }, { root: content, threshold: 0.1 });
+    io.observe(sentinel);
+
+    panicBtn.addEventListener('click', () => {
+      stopped = !stopped;
+      panicBtn.textContent = stopped ? 'Resume loading' : 'Stop loading';
+      sentinel.querySelector('div').textContent = stopped ? 'Loading paused.' : 'Loading additional sections…';
+      dialogText.textContent = stopped
+        ? 'Loading paused. No further sections will be added until you resume.'
+        : 'Loading resumed. Additional sections will continue to appear as you scroll.';
+      dialog.classList.add('active');
+      if (!stopped) topUp();
+    });
+
+    closeBtn.addEventListener('click', () => {
+      dialogText.textContent = 'Nothing is saved. You can safely close this tab to exit the form.';
+      dialog.classList.add('active');
+    });
+
+    dialogOk.addEventListener('click', () => dialog.classList.remove('active'));
+
+    function tickClock() {
+      const now = new Date();
+      document.getElementById('clock').textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    setInterval(tickClock, 1000);
+    tickClock();
+
+    initializeSeeds();
+    topUp();
+  </script>
+</body>
+</html>

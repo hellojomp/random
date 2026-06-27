@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pythagoras</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #f5f5f7; }
+canvas { display: block; width: 100%; height: 100%; }
+#hint {
+position: fixed; bottom: 18px; left: 0; right: 0;
+text-align: center; font: 13px/1 -apple-system, system-ui, sans-serif;
+color: #9a9aa2; letter-spacing: .04em; pointer-events: none; user-select: none;
+    }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">click</div>
+<script>
+const hint = document.getElementById('hint');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+// All triangles are black; their hypotenuses are drawn as faint white dashes.
+const BLACK = '#111';
+const BG    = '#f5f5f7';   // page background
+// Physics constants (pixels / seconds).
+const G = 2200;   // gravity
+// Timeline (seconds).
+const T_BLACK  = 1.0;   // hold the all-black square
+const T_DASH   = 0.7;   // fade the dashed hypotenuse lines in
+const T_HOLD   = 0.8;   // hold before things move
+const T_PHYS   = T_BLACK + T_DASH + T_HOLD; // when triangles let go
+const T_REMOVE = 0.35;  // fade all triangles out together
+const T_SETTLE = 1.05;  // inner square tips from vertex to edge
+const T_DONE   = 0.35;  // brief pause before the next animation
+const MIN_SQUARE = 5;   // stop shrinking when the square is this small (px)
+const RATIO_A = 0.6;    // long leg / outer side
+const ANIM_TRIANGLES = 0;
+const ANIM_SETTLE    = 1;
+// Game tuning.
+const ROLL_PEAK     = Math.PI / 2 / 1.05; // peak angular speed (square lying flat)
+const ROLL_SLOWDOWN = 0.6;  // how much it slows climbing onto a corner (0..1)
+const T_GROW        = 0.55; // corner triangles grow in
+// Game-over reveal timeline (seconds).
+const T_GO_HOLD  = 1.0;  // hold the final (too big) square
+const T_GO_GRID  = 1.0;  // show the pixel grid (still) so the player can process it
+const T_GO_COUNT = 1.5;  // roll the score down to its final value
+const T_GO_DONE  = 2.1;  // hold the final score, then replay the intro
+const SCORE_SCALE = 1000; // points per unit of (excess area / outline area)
+const FONT = '-apple-system, system-ui, sans-serif';
+const RED  = '#e0322b';
+const OUTLINE_STROKE = 'rgba(17,17,17,0.38)';
+let W = 0, H = 0, DPR = 1;
+let centerX, centerY, groundY, squareS = 0, initialSquareS = 0;
+let bodies = [];
+let innerSquare = [];
+let clock = 0;        // seconds since start
+let physOn = false;
+let last = 0;
+let currentAnim = ANIM_TRIANGLES;
+let seqPhase = 'intro'; // intro | active | hold | remove | settling | done
+let holdTimer = 0, removeTimer = 0, settleTimer = 0, doneTimer = 0;
+let triAlpha = 1;
+let settleAngle = 0, settleTarget = 0, settlePivot = null;
+let layoutHeavyLeft = true; // long leg on bottom-left; alternates each iteration
+// Game state.  attract -> (click) initFinish -> walking <-> growing -> gameover -> attract
+let gameState = 'attract';
+let score = 0;
+let walkS = 0;        // side of the current black (rotating) square
+let walkPhi = 0;      // tumble angle in [0, PI/2): 0 = flat, PI/4 = on a corner
+let walkDir = -1;     // tumble direction (sign of d walkPhi / dt), kept constant
+let growT = 0;        // grow-in timer
+let growLayout = null;
+let growToS = 0;
+// Game-over reveal state.
+let goPhase = 'hold'; // hold | count | done
+let goTimer = 0;
+let goF = 0, goO = 0; // final square side, outline side
+let goTopY = 0, goMidY = 0; // top of final square, top of outline
+let finalScore = 0;
+let scoreScale = 1;
+let displayScore = 0;
+let goPixels = [];   // red cells filling the leftover area, each with a random threshold
+let goPix = 6;       // pixel size
+let clickHistory = []; // {s, phi} of the square at each grow-click, for the mini history view
+function lerp(a, b, t) { return a + (b - a) * t; }
+function hex(c) {
+return [parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16)];
+    }
+function mix(c1, c2, t) {
+const a = hex(c1), b = hex(c2);
+return `rgb(${Math.round(lerp(a[0], b[0], t))},${Math.round(lerp(a[1], b[1], t))},${Math.round(lerp(a[2], b[2], t))})`;
+    }
+function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
+// Build a rigid triangle body from 3 absolute (world) points + color.
+function makeBody(p0, p1, p2, color) {
+const pts = [p0, p1, p2];
+// centroid
+const cx = (p0.x + p1.x + p2.x) / 3;
+const cy = (p0.y + p1.y + p2.y) / 3;
+// area (shoelace)
+const area = Math.abs(
+        (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y)
+      ) / 2;
+const mass = area;
+const verts = pts.map(p => ({ x: p.x - cx, y: p.y - cy }));
+// moment of inertia: 3 point masses at the vertices (good enough, stable)
+let I = 0;
+for (const v of verts) I += (mass / 3) * (v.x * v.x + v.y * v.y);
+// hypotenuse = longest edge (the face that sits on the inner diamond)
+const edges = [[0, 1], [1, 2], [2, 0]];
+let hyp = [0, 1], bestE = -1;
+for (const [i, j] of edges) {
+const dx = verts[i].x - verts[j].x, dy = verts[i].y - verts[j].y;
+const L = dx * dx + dy * dy;
+if (L > bestE) { bestE = L; hyp = [i, j]; }
+      }
+return {
+verts, color, hyp,
+cx, cy, theta: 0,
+vx: 0, vy: 0, omega: 0,
+invM: 1 / mass, invI: 1 / I,
+asleep: false,
+role: 'bottom',   // 'top' triangles animate, 'bottom' stay put
+mode: 'idle',     // 'idle' | 'static' | 'slide' | 'fall' | 'collapse' | 'rest'
+slideDir: { x: 0, y: 0 }, slideSpeed: 0,
+supportEdge: null,  // inner-square edge the hypotenuse slides on
+      };
+    }
+function rotatePoint(p, pivot, angle) {
+const dx = p.x - pivot.x, dy = p.y - pivot.y;
+const c = Math.cos(angle), s = Math.sin(angle);
+return { x: pivot.x + dx * c - dy * s, y: pivot.y + dx * s + dy * c };
+    }
+function innerScaleFactor() {
+return Math.hypot(RATIO_A, 1 - RATIO_A);
+    }
+function computeSettleTarget(a, b, heavyLeft) {
+// Tip about Pb onto the side opposite the heavier bottom triangle.
+return heavyLeft ? Math.atan2(-b, a) : Math.atan2(b, a);
+    }
+function settledInnerPoints() {
+const pivot = innerSquare[0];
+return innerSquare.map(p => rotatePoint(p, pivot, settleTarget));
+    }
+function commitSettledInnerSquare() {
+const pts = settledInnerPoints();
+pts[0].y = groundY;
+if (layoutHeavyLeft) pts[3].y = groundY;
+else pts[1].y = groundY;
+innerSquare = pts;
+settleAngle = 0;
+settlePivot = pts[0];
+    }
+function settledBottomLeftX() {
+if (layoutHeavyLeft) return Math.min(innerSquare[3].x, innerSquare[0].x);
+return Math.min(innerSquare[0].x, innerSquare[1].x);
+    }
+function buildLayout(S, x0, y0, heavyLeft = true) {
+const a = S * RATIO_A;
+const b = S - a;
+const cx = x0 + S / 2;
+const cy = y0 + S / 2;
+const gY = y0 + S;
+const A = { x: x0,     y: y0 + S };
+const B = { x: x0 + S, y: y0 + S };
+const C = { x: x0 + S, y: y0     };
+const D = { x: x0,     y: y0     };
+// Clockwise edge segments alternate a,b,a,b,… from each corner.
+// heavyLeft: every edge reads (a,b); heavyRight: every edge reads (b,a).
+let Pb, Pr, Pt, Pl;
+if (heavyLeft) {
+Pb = { x: x0 + a, y: y0 + S };
+Pr = { x: x0 + S, y: y0 + b };
+Pt = { x: x0 + b, y: y0     };
+Pl = { x: x0,     y: y0 + a };
+      } else {
+Pb = { x: x0 + b, y: y0 + S };
+Pr = { x: x0 + S, y: y0 + a };
+Pt = { x: x0 + a, y: y0     };
+Pl = { x: x0,     y: y0 + b };
+      }
+return { S, a, b, x0, y0, cx, cy, gY, heavyLeft, A, B, C, D, Pb, Pr, Pt, Pl, inner: [Pb, Pr, Pt, Pl] };
+    }
+function setup(size, cx) {
+DPR = Math.min(window.devicePixelRatio || 1, 2);
+W = window.innerWidth; H = window.innerHeight;
+canvas.width = W * DPR; canvas.height = H * DPR;
+canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+const S = size ?? Math.min(W, H) * 0.336;
+initialSquareS = size ? initialSquareS : S;
+const y0 = Math.max(H * 0.16, (H - S) / 2 - S * 0.05);
+const x0 = (cx ?? W / 2) - S / 2;
+groundY = y0 + S;
+layoutHeavyLeft = true;
+applyLayout(buildLayout(S, x0, y0, layoutHeavyLeft));
+    }
+function applyLayout(L) {
+squareS = L.S;
+layoutHeavyLeft = L.heavyLeft;
+centerX = L.x0 + L.S / 2;
+centerY = L.cy;
+innerSquare = L.inner.slice();
+bodies = [
+makeBody(L.A, L.Pb, L.Pl, BLACK),
+makeBody(L.B, L.Pr, L.Pb, BLACK),
+makeBody(L.C, L.Pt, L.Pr, BLACK),
+makeBody(L.D, L.Pl, L.Pt, BLACK),
+];
+for (const b of bodies) {
+b.role = b.cy < centerY ? 'top' : 'bottom';
+b.mode = b.role === 'bottom' ? 'static' : 'idle';
+      }
+settlePivot = L.Pb;
+settleTarget = computeSettleTarget(L.a, L.b, L.heavyLeft);
+    }
+function setupNextIteration() {
+const nextS = squareS * innerScaleFactor();
+if (nextS < MIN_SQUARE) {
+setup(initialSquareS);
+return;
+      }
+const x0 = settledBottomLeftX();
+const y0 = groundY - nextS;
+layoutHeavyLeft = !layoutHeavyLeft;
+applyLayout(buildLayout(nextS, x0, y0, layoutHeavyLeft));
+    }
+function beginTrianglesAnim() {
+currentAnim = ANIM_TRIANGLES;
+seqPhase = 'intro';
+clock = 0;
+physOn = false;
+triAlpha = 1;
+settleAngle = 0;
+holdTimer = removeTimer = settleTimer = doneTimer = 0;
+    }
+function beginSettleAnim() {
+currentAnim = ANIM_SETTLE;
+seqPhase = 'remove';
+removeTimer = 0;
+settleTimer = 0;
+settleAngle = 0;
+triAlpha = 1;
+physOn = false;
+    }
+function finishSettleAnim() {
+commitSettledInnerSquare();
+seqPhase = 'done';
+doneTimer = 0;
+    }
+function advanceSequence() {
+setupNextIteration();
+beginTrianglesAnim();
+    }
+// ---- Game ----------------------------------------------------------------
+// Layout for the game: the rotating square of side c = hypot(a,b) is the inner
+// diamond inscribed in an axis-aligned outer square of side S = a + b that sits
+// flat on the ground.  The four corner triangles have legs a and b.
+function gameLayout(a, b, x0, y0) {
+const S = a + b;
+const A = { x: x0,     y: y0 + S };
+const B = { x: x0 + S, y: y0 + S };
+const C = { x: x0 + S, y: y0     };
+const D = { x: x0,     y: y0     };
+const Pb = { x: x0 + a, y: y0 + S };
+const Pr = { x: x0 + S, y: y0 + b };
+const Pt = { x: x0 + b, y: y0     };
+const Pl = { x: x0,     y: y0 + a };
+return { S, a, b, x0, y0, A, B, C, D, Pb, Pr, Pt, Pl, inner: [Pb, Pr, Pt, Pl] };
+    }
+// The walking square: a rigid square of side walkS, tumbling in place about the
+// fixed center column (centerX) with its lowest vertex riding the ground.
+function walkLayout() {
+const a = walkS * Math.cos(walkPhi);
+const b = walkS * Math.sin(walkPhi);
+const S = a + b;
+const x0 = centerX - S / 2;
+const y0 = groundY - S;
+return gameLayout(a, b, x0, y0);
+    }
+// Angular speed of the tumbling square as a function of its tilt.  It is fastest
+// when the square lies flat (phi = 0 or PI/2) and slowest when balanced on a
+// corner (phi = PI/4), so a fall accelerates into the ground and the momentum
+// carries the square up onto the next corner -- a natural, continuous tumble.
+function rollOmega(phi) {
+const hNorm = (Math.cos(phi) + Math.sin(phi) - 1) / (Math.SQRT2 - 1); // 0 flat, 1 corner
+return ROLL_PEAK * Math.sqrt(Math.max(0.05, 1 - ROLL_SLOWDOWN * hNorm));
+    }
+// Begin the game from the current intro square: it stands as a diamond leaning
+// to one side, then tumbles flat and keeps rolling in that same direction.
+function beginGameFall() {
+walkS = squareS * innerScaleFactor();        // side of the inner (rotating) square
+const lean = Math.atan2(1 - RATIO_A, RATIO_A); // tilt of the standing diamond from flat
+if (layoutHeavyLeft) { walkPhi = lean; walkDir = -1; }      // falls toward phi = 0
+else { walkPhi = Math.PI / 2 - lean; walkDir = 1; }         // falls toward phi = PI/2
+    }
+function startGrowth() {
+growLayout = walkLayout();              // freeze the current tumble angle
+growToS = growLayout.S;
+growT = 0;
+clickHistory.push({ s: walkS, phi: walkPhi }); // record this click for the history view
+gameState = 'growing';
+    }
+function finishGrowth() {
+walkS = growToS;                        // the corners are absorbed: one big square
+walkPhi = 0;
+growLayout = null;
+if (walkS > initialSquareS) startGameover();
+else gameState = 'walking';
+    }
+function startGameover() {
+gameState = 'gameover';
+goPhase = 'hold';
+goTimer = 0;
+goF = walkS;                 // final (too big) square
+goO = initialSquareS;        // outline (target) square
+goTopY = groundY - goF;
+goMidY = groundY - goO;
+scoreScale = SCORE_SCALE / (goO * goO);
+finalScore = -Math.round((goF * goF - goO * goO) * scoreScale);
+displayScore = 0;
+buildGoPixels();
+    }
+// Tile the leftover area (final square minus the outline) with cells, each given
+// a random threshold so they can vanish in a random order as the count falls.
+function buildGoPixels() {
+goPixels = [];
+goPix = Math.max(5, Math.round(goO / 50));
+const Lx = centerX - goF / 2, Rx = centerX + goF / 2;
+const lx = centerX - goO / 2, rx = centerX + goO / 2;
+for (let y = goTopY; y < groundY; y += goPix) {
+for (let x = Lx; x < Rx; x += goPix) {
+const cx = x + goPix / 2, cy = y + goPix / 2;
+const inFinal = cx >= Lx && cx <= Rx && cy >= goTopY && cy <= groundY;
+const inOutline = cx >= lx && cx <= rx && cy >= goMidY && cy <= groundY;
+if (inFinal && !inOutline) goPixels.push({ x, y, r: Math.random() });
+        }
+      }
+    }
+function gameoverToAttract() {
+setup(initialSquareS, centerX);         // replay the intro where the outline was
+beginTrianglesAnim();
+gameState = 'attract';
+    }
+function trianglesAnimDone() {
+return bodies.filter(b => b.role === 'top').every(b => b.mode === 'rest');
+    }
+function launch() {
+// Bottom two are already on the ground; only the top two come loose.
+// Each top triangle rests with its hypotenuse flush on a slanted face of the
+// inner diamond. It slides down that face while the hypotenuse overlaps the
+// edge; once it clears the inner square it drops straight down until the
+// lowest corner hits the ground, then collapses flat.
+for (const b of bodies) {
+if (b.role !== 'top') continue;
+const p0 = worldVertex(b, b.hyp[0]), p1 = worldVertex(b, b.hyp[1]);
+let dx = p1.x - p0.x, dy = p1.y - p0.y;
+if (dy < 0) { dx = -dx; dy = -dy; } // orient down-slope (outward + down)
+const L = Math.hypot(dx, dy);
+b.slideDir = { x: dx / L, y: dy / L };
+b.slideSpeed = 0;
+b.vx = 0; b.vy = 0; b.omega = 0;
+// inner-square edge the hypotenuse rests on (Pt–Pr for right, Pl–Pt for left)
+b.supportEdge = b.cx > centerX ? [innerSquare[2], innerSquare[1]] : [innerSquare[3], innerSquare[2]];
+b.mode = 'slide';
+      }
+    }
+function worldVertex(b, i) {
+const c = Math.cos(b.theta), s = Math.sin(b.theta);
+const v = b.verts[i];
+return { x: b.cx + v.x * c - v.y * s, y: b.cy + v.x * s + v.y * c };
+    }
+// Index of the lowest (largest y) vertex of a body, with its world position.
+function lowestVertex(b) {
+let idx = 0, best = worldVertex(b, 0);
+for (let i = 1; i < 3; i++) {
+const wv = worldVertex(b, i);
+if (wv.y > best.y) { best = wv; idx = i; }
+      }
+return { idx, wv: best };
+    }
+// True while the hypotenuse still overlaps its inner-square support edge.
+function hypOnSupportEdge(b) {
+const [P0, P1] = b.supportEdge;
+const ex = P1.x - P0.x, ey = P1.y - P0.y;
+const L2 = ex * ex + ey * ey;
+if (L2 < 1e-6) return false;
+const proj = p => ((p.x - P0.x) * ex + (p.y - P0.y) * ey) / L2;
+const h0 = worldVertex(b, b.hyp[0]), h1 = worldVertex(b, b.hyp[1]);
+const tMin = Math.min(proj(h0), proj(h1)), tMax = Math.max(proj(h0), proj(h1));
+return tMax >= -0.01 && tMin <= 1.01 && tMax - tMin > 0.01;
+    }
+// Motion for the two top triangles:
+//   slide  -> the triangle slides down the inner-square edge (its hypotenuse
+//             glides along that edge line) while it still overlaps that edge.
+//   fall     -> no inner-square contact; drop straight down (no horizontal drift).
+//   collapse -> a frictionless floor. The grounded corner gets only a vertical
+//             normal impulse, so horizontal momentum is conserved: the corner
+//             slides outward along the ground while the impulse's torque rotates
+//             the triangle down flat. No pin, so no bounce-back / ricochet.
+function step(dt) {
+for (const b of bodies) {
+if (b.role !== 'top' || b.mode === 'rest') continue;
+
+if (b.mode === 'slide') {
+// frictionless slide down the inner-square edge (pure translation along it)
+b.slideSpeed += G * b.slideDir.y * dt;
+const ds = b.slideSpeed * dt;
+b.cx += b.slideDir.x * ds;
+b.cy += b.slideDir.y * ds;
+if (!hypOnSupportEdge(b)) {
+// left the inner square — stop following the incline, fall vertically
+b.vx = 0;
+b.vy = b.slideDir.y * b.slideSpeed;
+b.omega = 0;
+b.mode = 'fall';
+          } else {
+const lo = lowestVertex(b);
+if (lo.wv.y >= groundY) {
+b.cy -= (lo.wv.y - groundY);            // seat that corner on the floor
+b.vx = b.slideDir.x * b.slideSpeed;
+b.vy = b.slideDir.y * b.slideSpeed;
+b.omega = 0;
+b.mode = 'collapse';
+            }
+          }
+        } else if (b.mode === 'fall') {
+b.vy += G * dt;
+b.cy += b.vy * dt;
+const lo = lowestVertex(b);
+if (lo.wv.y >= groundY) {
+b.cy -= (lo.wv.y - groundY);
+b.vx = 0;
+b.omega = 0;
+b.mode = 'collapse';
+          }
+        } else if (b.mode === 'collapse') {
+// integrate under gravity
+b.vy += G * dt;
+b.cx += b.vx * dt;
+b.cy += b.vy * dt;
+b.theta += b.omega * dt;
+
+const lo = lowestVertex(b);
+if (lo.wv.y > groundY) {
+// position correction (vertical only -- frictionless floor)
+b.cy -= (lo.wv.y - groundY);
+const rx = lo.wv.x - b.cx;             // horizontal arm from CoM to contact
+// vertical velocity of the contact point
+const vPy = b.vy + b.omega * rx;
+if (vPy > 0) {                         // moving into the floor -> cancel it
+// vertical-only impulse; horizontal velocity (the outward slide) is kept
+const Jy = -vPy / (b.invM + rx * rx * b.invI);
+b.vy    += Jy * b.invM;
+b.omega += rx * Jy * b.invI;
+            }
+// settle once a second vertex also meets the ground (an edge lies flat)
+let settle = false, extra = 0;
+for (let i = 0; i < 3; i++) {
+if (i === lo.idx) continue;
+const wy = worldVertex(b, i).y;
+if (wy >= groundY - 0.75) { settle = true; if (wy - groundY > extra) extra = wy - groundY; }
+            }
+if (settle) {
+if (extra > 0) b.cy -= extra;        // lay the edge perfectly flat
+b.vx = 0; b.vy = 0; b.omega = 0;
+b.mode = 'rest';
+b.asleep = true;
+            }
+          }
+        }
+      }
+    }
+function drawBody(b, dashAlpha, alpha) {
+if (alpha <= 0) return;
+const c = Math.cos(b.theta), s = Math.sin(b.theta);
+ctx.save();
+ctx.globalAlpha = alpha;
+ctx.beginPath();
+for (let i = 0; i < 3; i++) {
+const v = b.verts[i];
+const x = b.cx + v.x * c - v.y * s;
+const y = b.cy + v.x * s + v.y * c;
+if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+ctx.closePath();
+ctx.fillStyle = BLACK;
+ctx.fill();
+ctx.lineWidth = 1; ctx.strokeStyle = BLACK; ctx.stroke();
+if (dashAlpha > 0) {
+const h0 = worldVertex(b, b.hyp[0]), h1 = worldVertex(b, b.hyp[1]);
+ctx.globalAlpha = alpha * 0.5 * dashAlpha;
+ctx.setLineDash([5, 6]);
+ctx.lineWidth = 1.2;
+ctx.strokeStyle = '#ffffff';
+ctx.beginPath();
+ctx.moveTo(h0.x, h0.y);
+ctx.lineTo(h1.x, h1.y);
+ctx.stroke();
+      }
+ctx.restore();
+    }
+function innerSquarePoints() {
+if (!settlePivot || settleAngle === 0) return innerSquare;
+return innerSquare.map(p => rotatePoint(p, settlePivot, settleAngle));
+    }
+function drawInnerSquare(alpha) {
+if (alpha <= 0) return;
+const pts = innerSquarePoints();
+ctx.save();
+ctx.globalAlpha = alpha;
+ctx.beginPath();
+pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+ctx.closePath();
+ctx.fillStyle = BLACK;
+ctx.fill();
+ctx.restore();
+    }
+function drawFormula(alpha) {
+if (alpha <= 0) return;
+const size = Math.max(17, squareS * 0.11);
+ctx.save();
+ctx.globalAlpha = alpha;
+ctx.fillStyle = '#3a3a3c';
+ctx.font = `${size}px -apple-system, system-ui, sans-serif`;
+ctx.textAlign = 'center';
+ctx.textBaseline = 'top';
+ctx.fillText('a² + b² = c²', centerX, groundY + size * 0.55);
+ctx.restore();
+    }
+function renderAttract() {
+let dash = 0;
+if (currentAnim === ANIM_TRIANGLES) {
+if (clock > T_BLACK) dash = Math.min(1, (clock - T_BLACK) / T_DASH);
+      } else if (seqPhase === 'settling' || seqPhase === 'done') {
+dash = 1;
+      }
+dash = easeOut(dash);
+drawInnerSquare(1);
+for (const b of bodies) if (b.role === 'bottom') drawBody(b, dash, triAlpha);
+for (const b of bodies) if (b.role === 'top') drawBody(b, dash, triAlpha);
+drawFormula(dash * triAlpha);
+    }
+function fillPoly(pts, alpha) {
+if (alpha <= 0) return;
+ctx.save();
+ctx.globalAlpha = alpha;
+ctx.beginPath();
+pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+ctx.closePath();
+ctx.fillStyle = BLACK;
+ctx.fill();
+ctx.restore();
+    }
+// The ghost of the original square: the target the player grows toward.  Drawn
+// behind everything during the whole game and kept on screen until the replay.
+function drawOutline() {
+const L = centerX - initialSquareS / 2, T = groundY - initialSquareS;
+ctx.save();
+ctx.lineWidth = 1.5;
+ctx.strokeStyle = OUTLINE_STROKE;
+ctx.strokeRect(L, T, initialSquareS, initialSquareS);
+ctx.restore();
+    }
+function renderInitFinish() {
+drawOutline();
+fillPoly(walkLayout().inner, 1);                 // the standing diamond
+for (const b of bodies) drawBody(b, 1, triAlpha); // its triangles dissolving
+    }
+function renderWalking() {
+drawOutline();
+fillPoly(walkLayout().inner, 1);
+    }
+function renderGrowing() {
+drawOutline();
+const L = growLayout;
+const t = easeOut(Math.min(1, growT / T_GROW));
+// Guide lines dropped from the furthest-left/right points reveal a and b.
+const guide = Math.sin(Math.PI * Math.min(1, growT / T_GROW));
+if (guide > 0) {
+ctx.save();
+ctx.globalAlpha = guide * 0.5;
+ctx.strokeStyle = BLACK;
+ctx.lineWidth = 1.2;
+ctx.setLineDash([5, 6]);
+ctx.beginPath();
+ctx.moveTo(L.Pl.x, L.Pl.y); ctx.lineTo(L.A.x, L.A.y);
+ctx.moveTo(L.Pr.x, L.Pr.y); ctx.lineTo(L.B.x, L.B.y);
+ctx.stroke();
+ctx.restore();
+      }
+fillPoly(L.inner, 1);                       // the rotating square (now frozen)
+fillPoly([L.A, L.Pb, L.Pl], t);            // four corner triangles grow in
+fillPoly([L.B, L.Pr, L.Pb], t);
+fillPoly([L.C, L.Pt, L.Pr], t);
+fillPoly([L.D, L.Pl, L.Pt], t);
+    }
+function renderGameover() {
+drawOutline();
+if (goPhase === 'hold') {
+ctx.fillStyle = BLACK;
+ctx.fillRect(centerX - goF / 2, goTopY, goF, goF);
+return;
+      }
+// Leftover area as pixels that vanish randomly as the counter falls.
+const removeFrac = finalScore !== 0 ? Math.min(1, Math.max(0, displayScore / finalScore)) : 1;
+ctx.fillStyle = BLACK;
+const s = Math.max(1, goPix - 1);
+for (const p of goPixels) {
+if (p.r > removeFrac) ctx.fillRect(p.x, p.y, s, s);
+      }
+    }
+function drawScore() {
+ctx.save();
+const pad = Math.max(22, Math.min(W, H) * 0.04);
+const numSize = Math.max(30, Math.min(W, H) * 0.06);
+const labelSize = Math.max(12, numSize * 0.32);
+const x = W - pad;
+ctx.fillStyle = BLACK;
+ctx.textBaseline = 'top';
+ctx.font = `600 ${numSize}px ${FONT}`;
+ctx.textAlign = 'right';
+const numStr = String(score);
+const numW = ctx.measureText(numStr).width;
+ctx.fillText(numStr, x, pad);
+const numCenter = x - numW / 2;
+ctx.font = `500 ${labelSize}px ${FONT}`;
+ctx.textAlign = 'center';
+ctx.fillStyle = '#9a9aa2';
+ctx.fillText('SCORE', numCenter, pad + numSize * 1.02);
+ctx.restore();
+    }
+// A single rolling odometer wheel for one digit place.
+function drawDigitWheel(x, w, top, glyphH, place, mag, font) {
+const p10 = Math.pow(10, place);
+const v = mag / p10;
+const d = Math.floor(v) % 10;
+// A wheel only rolls while every lower wheel is at 9 (a carry passing through).
+const off = (Math.floor(mag) % p10 === p10 - 1) ? (mag - Math.floor(mag)) : 0;
+ctx.save();
+ctx.beginPath();
+ctx.rect(x, top, w, glyphH);
+ctx.clip();
+ctx.fillStyle = RED;
+ctx.font = font;
+ctx.textAlign = 'center';
+ctx.textBaseline = 'top';
+const cx = x + w / 2;
+ctx.fillText(String(d), cx, top - off * glyphH);
+ctx.fillText(String((d + 1) % 10), cx, top - off * glyphH + glyphH);
+ctx.restore();
+    }
+// Red, odometer-style score that rolls down into the negatives.
+function drawRollingScore(value) {
+ctx.save();
+const pad = Math.max(22, Math.min(W, H) * 0.04);
+const numSize = Math.max(30, Math.min(W, H) * 0.06);
+const labelSize = Math.max(12, numSize * 0.32);
+const font = `600 ${numSize}px ${FONT}`;
+ctx.font = font;
+const mag = Math.abs(value);
+const finMag = Math.abs(finalScore);
+const digits = Math.max(1, Math.floor(Math.log10(Math.max(1, finMag))) + 1);
+const dw = ctx.measureText('0').width;
+const minusW = ctx.measureText('-').width;
+const totalW = minusW + digits * dw;
+const x0 = W - pad - totalW;
+ctx.fillStyle = RED;
+ctx.textBaseline = 'top';
+ctx.textAlign = 'left';
+ctx.fillText('-', x0, pad);
+let dx = x0 + minusW;
+for (let p = digits - 1; p >= 0; p--) {
+drawDigitWheel(dx, dw, pad, numSize, p, mag, font);
+dx += dw;
+      }
+ctx.font = `500 ${labelSize}px ${FONT}`;
+ctx.textAlign = 'center';
+ctx.fillStyle = '#9a9aa2';
+ctx.fillText('SCORE', x0 + totalW / 2, pad + numSize * 1.02);
+ctx.restore();
+    }
+// Mini history view: every grow-click's square (its size and tilt), drawn as
+// concentric unfilled black squares so the player can see their run at a glance.
+function drawClickHistory() {
+if (!clickHistory.length) return;
+const pad = Math.max(22, Math.min(W, H) * 0.04);
+const numSize = Math.max(30, Math.min(W, H) * 0.06);
+const labelSize = Math.max(12, numSize * 0.32);
+const box = Math.max(70, Math.min(W, H) * 0.13);
+const cx = W - pad - box / 2;                       // aligned under the score
+const cy = pad + numSize * 1.02 + labelSize + box * 0.5 + box * 0.22;
+const scale = (box * 0.92) / initialSquareS;        // outline (target) ~ the box
+ctx.save();
+ctx.lineWidth = 1;
+ctx.strokeStyle = 'rgba(17,17,17,0.55)';
+for (const c of clickHistory) {
+const half = c.s * scale / 2;
+ctx.save();
+ctx.translate(cx, cy);
+ctx.rotate(c.phi);
+ctx.strokeRect(-half, -half, half * 2, half * 2);
+ctx.restore();
+      }
+ctx.restore();
+    }
+const HINTS = { attract: 'click to start', walking: 'click to grow', initFinish: '', growing: '', gameover: '' };
+let lastHint = null;
+function render() {
+ctx.clearRect(0, 0, W, H);
+if (gameState === 'attract') renderAttract();
+else if (gameState === 'initFinish') renderInitFinish();
+else if (gameState === 'walking') renderWalking();
+else if (gameState === 'growing') renderGrowing();
+else if (gameState === 'gameover') renderGameover();
+if (gameState === 'gameover' && (goPhase === 'count' || goPhase === 'done')) drawRollingScore(displayScore);
+else if (gameState !== 'attract') drawScore();
+if (gameState !== 'attract') drawClickHistory();
+const h = HINTS[gameState] || '';
+if (h !== lastHint) { hint.textContent = h; lastHint = h; }
+    }
+function updateSequence(dt) {
+if (currentAnim === ANIM_TRIANGLES) {
+if (seqPhase === 'intro') {
+if (clock >= T_PHYS) {
+physOn = true;
+seqPhase = 'active';
+launch();
+          }
+        } else if (seqPhase === 'active' && physOn && trianglesAnimDone()) {
+seqPhase = 'hold';
+holdTimer = 0;
+        } else if (seqPhase === 'hold') {
+holdTimer += dt;
+if (holdTimer >= T_DONE) beginSettleAnim();
+        }
+      } else if (currentAnim === ANIM_SETTLE) {
+if (seqPhase === 'remove') {
+removeTimer += dt;
+triAlpha = 1 - easeOut(Math.min(1, removeTimer / T_REMOVE));
+if (removeTimer >= T_REMOVE) {
+triAlpha = 0;
+seqPhase = 'settling';
+settleTimer = 0;
+settleAngle = 0;
+          }
+        } else if (seqPhase === 'settling') {
+settleTimer += dt;
+const t = easeOut(Math.min(1, settleTimer / T_SETTLE));
+settleAngle = t * settleTarget;
+if (settleTimer >= T_SETTLE) {
+settleAngle = settleTarget;
+finishSettleAnim();
+          }
+        } else if (seqPhase === 'done') {
+doneTimer += dt;
+if (doneTimer >= T_DONE) advanceSequence();
+        }
+      }
+    }
+function frame(now) {
+if (!last) last = now;
+let dt = (now - last) / 1000;
+last = now;
+if (dt > 0.05) dt = 0.05;
+clock += dt;
+if (gameState === 'attract') {
+updateSequence(dt);
+if (physOn) {
+const sub = 8, h = dt / sub;
+for (let i = 0; i < sub; i++) step(h);
+        }
+      } else if (gameState === 'initFinish') {
+// Dissolve the triangles while the diamond stands, then let it tumble.
+removeTimer += dt;
+triAlpha = 1 - easeOut(Math.min(1, removeTimer / T_REMOVE));
+if (removeTimer >= T_REMOVE) { triAlpha = 0; gameState = 'walking'; }
+      } else if (gameState === 'walking') {
+walkPhi += walkDir * rollOmega(walkPhi) * dt;
+if (walkPhi < 0) walkPhi += Math.PI / 2;
+if (walkPhi >= Math.PI / 2) walkPhi -= Math.PI / 2;
+      } else if (gameState === 'growing') {
+growT += dt;
+if (growT >= T_GROW) finishGrowth();
+      } else if (gameState === 'gameover') {
+goTimer += dt;
+if (goPhase === 'hold') {
+if (goTimer >= T_GO_HOLD) { goPhase = 'grid'; goTimer = 0; }
+        } else if (goPhase === 'grid') {
+if (goTimer >= T_GO_GRID) { goPhase = 'count'; goTimer = 0; }
+        } else if (goPhase === 'count') {
+const t = Math.min(1, goTimer / T_GO_COUNT);
+displayScore = finalScore * easeOut(t);          // roll the counter to its value
+if (goTimer >= T_GO_COUNT) { displayScore = finalScore; goPhase = 'done'; goTimer = 0; }
+        } else if (goPhase === 'done') {
+if (goTimer >= T_GO_DONE) gameoverToAttract();
+        }
+      }
+render();
+requestAnimationFrame(frame);
+    }
+function handleClick() {
+if (gameState === 'attract') {
+// Finish the intro: re-form the standing square, dissolve its triangles,
+// then let it tumble flat with momentum and roll on -- the game begins.
+score = 0;
+clickHistory = [];
+applyLayout(buildLayout(squareS, centerX - squareS / 2, groundY - squareS, layoutHeavyLeft));
+beginGameFall();
+triAlpha = 1;
+removeTimer = 0;
+currentAnim = ANIM_SETTLE;
+gameState = 'initFinish';
+      } else if (gameState === 'walking') {
+startGrowth();
+      }
+    }
+function onResize() {
+setup();
+beginTrianglesAnim();
+gameState = 'attract';
+last = 0;
+    }
+window.addEventListener('resize', onResize);
+canvas.addEventListener('pointerdown', handleClick);
+setup();
+beginTrianglesAnim();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

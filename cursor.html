@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cursor</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #fff; touch-action: none; cursor: none; }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: none; }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <script>
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+
+    const API = '/api/sessions';
+    const CURSOR_SIZE = 1;
+    const SQUARE_FRAC = 0.24;
+    const MIN_GRID = 10;
+    const COLOR_BLACK = '#000';
+    const COLOR_RED = '#e52521';
+    const HIT_RADIUS = 14;
+    const KILL_MS = 1000;
+    const EXPLOSION_MS = 360;
+
+    const PHYS = {
+      spring: 0.011,
+      friction: 0.91,
+      repulse: 0.006,
+      repulseR2: 11 * 11,
+      crowdR2: 22 * 22,
+      crowdPull: 0.0012,
+      jitter: 0.012,
+      maxSpeed: 0.85,
+    };
+
+    let W = 0, H = 0;
+    let grid = MIN_GRID;
+    let square = { cx: 0, cy: 0, half: 0 };
+    let particles = [];
+    let replays = [];
+    let explosions = [];
+    let sessionId = crypto.randomUUID();
+    let sessionStart = performance.now();
+    let recording = [];
+    let lastFrame = performance.now();
+    let mouse = { x: null, y: null };
+    let userRed = false;
+    let redParticleIndex = -1;
+
+    function resize() {
+      W = canvas.width = window.innerWidth;
+      H = canvas.height = window.innerHeight;
+      const side = Math.min(W, H) * SQUARE_FRAC;
+      square = { cx: W / 2, cy: H / 2, half: side / 2 };
+      layoutSquare();
+    }
+
+    function layoutSquare() {
+      const { cx, cy, half } = square;
+      const spacing = (half * 2) / (grid - 1);
+      const left = cx - half;
+      const top = cy - half;
+      for (let i = 0; i < particles.length; i++) {
+        const row = Math.floor(i / grid);
+        const col = i % grid;
+        const hx = left + col * spacing;
+        const hy = top + row * spacing;
+        particles[i].hx = hx;
+        particles[i].hy = hy;
+        if (!particles[i].replay) {
+          particles[i].x = hx;
+          particles[i].y = hy;
+        }
+      }
+    }
+
+    function makeParticles(count) {
+      particles = [];
+      for (let i = 0; i < count; i++) {
+        particles.push({
+          hx: 0, hy: 0, x: 0, y: 0, vx: 0, vy: 0,
+          replay: null,
+        });
+      }
+    }
+
+    function ensureParticles(n) {
+      const need = Math.max(MIN_GRID * MIN_GRID, n);
+      grid = Math.max(MIN_GRID, Math.ceil(Math.sqrt(need)));
+      const total = grid * grid;
+      if (particles.length === total) return;
+      const prev = particles.slice();
+      const prevRed = redParticleIndex;
+      makeParticles(total);
+      for (let i = 0; i < prev.length && i < replays.length; i++) {
+        particles[i].replay = prev[i].replay;
+        if (particles[i].replay) particles[i].replay.particle = particles[i];
+      }
+      layoutSquare();
+      if (prevRed >= 0 && prevRed < particles.length && !particles[prevRed].replay) {
+        redParticleIndex = prevRed;
+      } else {
+        pickRandomRed();
+      }
+    }
+
+    function idleIndices() {
+      const out = [];
+      for (let i = 0; i < particles.length; i++) {
+        if (!particles[i].replay) out.push(i);
+      }
+      return out;
+    }
+
+    function pickRandomRed() {
+      const idle = idleIndices();
+      redParticleIndex = idle.length
+        ? idle[Math.floor(Math.random() * idle.length)]
+        : -1;
+    }
+
+    function closestIdleParticle(x, y) {
+      const idle = idleIndices();
+      if (!idle.length) return -1;
+      let best = idle[0];
+      let bestD = Infinity;
+      for (const i of idle) {
+        const p = particles[i];
+        const d = (p.x - x) ** 2 + (p.y - y) ** 2;
+        if (d < bestD) { bestD = d; best = i; }
+      }
+      return best;
+    }
+
+    function inSquare(x, y) {
+      const { cx, cy, half } = square;
+      return x >= cx - half && x <= cx + half && y >= cy - half && y <= cy + half;
+    }
+
+    function scalePoint(pt, srcVp, dstW, dstH) {
+      const sx = srcVp?.w || dstW;
+      const sy = srcVp?.h || dstH;
+      return { x: pt[1] * dstW / sx, y: pt[2] * dstH / sy };
+    }
+
+    function buildReplay(data) {
+      const pts = data.points;
+      if (!pts || pts.length < 2) return null;
+      const duration = pts[pts.length - 1][0];
+      if (duration <= 0) return null;
+      return {
+        data,
+        duration,
+        elapsed: Math.random() * duration,
+        damage: 0,
+        particle: null,
+      };
+    }
+
+    function samplePath(replay, t) {
+      const pts = replay.data.points;
+      const srcVp = replay.data.viewport;
+      const duration = replay.duration;
+      t = ((t % duration) + duration) % duration;
+
+      let lo = 0, hi = pts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (pts[mid][0] < t) lo = mid + 1;
+        else hi = mid;
+      }
+      const i = Math.max(1, lo);
+      const a = pts[i - 1];
+      const b = pts[i];
+      const span = b[0] - a[0];
+      const u = span > 0 ? (t - a[0]) / span : 0;
+      const p0 = scalePoint(a, srcVp, W, H);
+      const p1 = scalePoint(b, srcVp, W, H);
+      return {
+        x: p0.x + (p1.x - p0.x) * u,
+        y: p0.y + (p1.y - p0.y) * u,
+      };
+    }
+
+    function assignReplays() {
+      for (let i = 0; i < replays.length; i++) {
+        if (!replays[i].particle) {
+          replays[i].particle = particles[i];
+          particles[i].replay = replays[i];
+        }
+      }
+    }
+
+    async function loadSessions() {
+      try {
+        const res = await fetch(API);
+        if (!res.ok) return;
+        const sessions = await res.json();
+        replays = sessions.map(buildReplay).filter(Boolean);
+        ensureParticles(replays.length);
+        assignReplays();
+        pickRandomRed();
+      } catch (_) {}
+    }
+
+    function recordPoint(x, y, now) {
+      const t = Math.round(now - sessionStart);
+      const last = recording[recording.length - 1];
+      if (last && last[1] === x && last[2] === y) return;
+      recording.push([t, x, y]);
+    }
+
+    function saveSession() {
+      if (recording.length < 2) return;
+      const payload = JSON.stringify({
+        id: sessionId,
+        timestamp: Date.now(),
+        viewport: { w: W, h: H },
+        points: recording,
+      });
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(API, new Blob([payload], { type: 'application/json' }));
+      } else {
+        fetch(API, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true,
+        }).catch(() => {});
+      }
+    }
+
+    function deleteSession(id) {
+      fetch(`${API}/${id}`, { method: 'DELETE' }).catch(() => {});
+    }
+
+    function destroyReplay(replay, x, y) {
+      explosions.push({
+        x, y,
+        start: performance.now(),
+        duration: EXPLOSION_MS,
+        rotation: Math.random() * Math.PI * 2,
+      });
+      const p = replay.particle;
+      if (p) {
+        p.replay = null;
+        p.vx = 0;
+        p.vy = 0;
+        p.x = p.hx;
+        p.y = p.hy;
+      }
+      replays = replays.filter(r => r !== replay);
+      deleteSession(replay.data.id);
+    }
+
+    function updateDamage(dt) {
+      if (!userRed || mouse.x === null) return;
+      const dtMs = dt * 1000;
+      for (let i = replays.length - 1; i >= 0; i--) {
+        const r = replays[i];
+        const p = r.particle;
+        if (!p) continue;
+        if (Math.hypot(p.x - mouse.x, p.y - mouse.y) < HIT_RADIUS) {
+          r.damage += dtMs;
+          if (r.damage >= KILL_MS) destroyReplay(r, p.x, p.y);
+        }
+      }
+    }
+
+    function updateExplosions(now) {
+      explosions = explosions.filter(ex => now - ex.start < ex.duration);
+    }
+
+    function handleSquareClick(x, y) {
+      if (!inSquare(x, y)) return;
+      if (userRed) {
+        userRed = false;
+        redParticleIndex = closestIdleParticle(x, y);
+      } else {
+        userRed = true;
+      }
+    }
+
+    function updateParticles(dt) {
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        if (p.replay) {
+          p.replay.elapsed += dt * 1000;
+          const pos = samplePath(p.replay, p.replay.elapsed);
+          p.x = pos.x;
+          p.y = pos.y;
+          continue;
+        }
+
+        let fx = (p.hx - p.x) * PHYS.spring;
+        let fy = (p.hy - p.y) * PHYS.spring;
+        fx += (Math.random() - 0.5) * PHYS.jitter;
+        fy += (Math.random() - 0.5) * PHYS.jitter;
+
+        for (let j = 0; j < particles.length; j++) {
+          if (i === j || particles[j].replay) continue;
+          const o = particles[j];
+          const dx = p.x - o.x;
+          const dy = p.y - o.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < 1) continue;
+
+          if (d2 < PHYS.repulseR2) {
+            const push = (PHYS.repulseR2 - d2) / d2 * PHYS.repulse;
+            fx += dx * push;
+            fy += dy * push;
+          } else if (d2 < PHYS.crowdR2) {
+            const pull = (1 - Math.sqrt(d2) / Math.sqrt(PHYS.crowdR2)) * PHYS.crowdPull;
+            fx -= dx * pull;
+            fy -= dy * pull;
+          }
+        }
+
+        p.vx = (p.vx + fx) * PHYS.friction;
+        p.vy = (p.vy + fy) * PHYS.friction;
+        const sp2 = p.vx * p.vx + p.vy * p.vy;
+        if (sp2 > PHYS.maxSpeed * PHYS.maxSpeed) {
+          const s = PHYS.maxSpeed / Math.sqrt(sp2);
+          p.vx *= s;
+          p.vy *= s;
+        }
+        p.x += p.vx;
+        p.y += p.vy;
+      }
+    }
+
+    function tracePointer(s) {
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, 13 * s);
+      ctx.lineTo(3 * s, 10 * s);
+      ctx.lineTo(5 * s, 14 * s);
+      ctx.lineTo(6.5 * s, 13.5 * s);
+      ctx.lineTo(4.5 * s, 9 * s);
+      ctx.lineTo(8 * s, 9 * s);
+      ctx.closePath();
+    }
+
+    function drawPointer(x, y, color = COLOR_BLACK, damageRatio = 0) {
+      const s = CURSOR_SIZE;
+      const scale = 1 + Math.min(1, damageRatio) * 0.5;
+      const h = 14 * s;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(scale, scale);
+
+      if (damageRatio > 0) {
+        ctx.beginPath();
+        tracePointer(s);
+        ctx.fillStyle = COLOR_BLACK;
+        ctx.fill();
+
+        ctx.save();
+        ctx.beginPath();
+        tracePointer(s);
+        ctx.clip();
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(-1, 0, 10 * s, h * Math.min(1, damageRatio));
+        ctx.restore();
+
+        ctx.beginPath();
+        tracePointer(s);
+        ctx.strokeStyle = COLOR_BLACK;
+        ctx.lineWidth = 1 / scale;
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        tracePointer(s);
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function drawExplosion(ex, now) {
+      const t = (now - ex.start) / ex.duration;
+      const fade = 1 - t * t;
+      const pop = 1 - Math.pow(1 - Math.min(t * 1.35, 1), 3);
+      const travel = pop * 10;
+      const segHalf = 2.5;
+      const lineCount = 5;
+
+      ctx.save();
+      ctx.strokeStyle = `rgba(0, 0, 0, ${fade * 0.85})`;
+      ctx.lineWidth = 1.5;
+      ctx.lineCap = 'round';
+
+      for (let i = 0; i < lineCount; i++) {
+        const angle = ex.rotation + (Math.PI * 2 * i) / lineCount;
+        const cos = Math.cos(angle);
+        const sin = Math.sin(angle);
+        const cx = ex.x + cos * travel;
+        const cy = ex.y + sin * travel;
+        ctx.beginPath();
+        ctx.moveTo(cx - cos * segHalf, cy - sin * segHalf);
+        ctx.lineTo(cx + cos * segHalf, cy + sin * segHalf);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function particleColor(i) {
+      const p = particles[i];
+      if (p.replay) return COLOR_BLACK;
+      if (userRed) return COLOR_RED;
+      if (i === redParticleIndex) return COLOR_RED;
+      return COLOR_BLACK;
+    }
+
+    function render(now) {
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, W, H);
+
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        const damage = p.replay ? p.replay.damage / KILL_MS : 0;
+        drawPointer(p.x, p.y, particleColor(i), damage);
+      }
+
+      for (const ex of explosions) drawExplosion(ex, now);
+
+      if (mouse.x !== null) {
+        drawPointer(mouse.x, mouse.y, userRed ? COLOR_RED : COLOR_BLACK);
+      }
+    }
+
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastFrame) / 1000);
+      lastFrame = now;
+      updateParticles(dt);
+      updateDamage(dt);
+      updateExplosions(now);
+      render(now);
+      requestAnimationFrame(loop);
+    }
+
+    function setMouse(x, y) {
+      mouse.x = x;
+      mouse.y = y;
+    }
+
+    function onPointer(x, y) {
+      setMouse(x, y);
+      recordPoint(x, y, performance.now());
+    }
+
+    window.addEventListener('resize', resize);
+    window.addEventListener('mousemove', e => onPointer(e.clientX, e.clientY));
+    window.addEventListener('mouseleave', () => { mouse.x = null; mouse.y = null; });
+    window.addEventListener('mousedown', e => handleSquareClick(e.clientX, e.clientY));
+    window.addEventListener('beforeunload', saveSession);
+    window.addEventListener('pagehide', saveSession);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') saveSession();
+    });
+    canvas.addEventListener('touchstart', e => {
+      const t = e.touches[0];
+      if (t) {
+        onPointer(t.clientX, t.clientY);
+        handleSquareClick(t.clientX, t.clientY);
+      }
+    }, { passive: true });
+    canvas.addEventListener('touchmove', e => {
+      const t = e.touches[0];
+      if (t) onPointer(t.clientX, t.clientY);
+    }, { passive: true });
+
+    makeParticles(MIN_GRID * MIN_GRID);
+    resize();
+    pickRandomRed();
+    loadSessions();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>

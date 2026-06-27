@@ -1,0 +1,796 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Parallel Lines — Combined</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #fff; }
+    canvas { display: block; width: 100%; height: 100%; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+
+    const LAYOUT = { topFrac: 0.58, mobileBreakpoint: 768 };
+
+    function isMobileLayout() {
+      return Math.min(window.innerWidth, window.innerHeight) < LAYOUT.mobileBreakpoint;
+    }
+
+    function indexPointCount(w) {
+      if (!isMobileLayout()) return 72;
+      return Math.max(22, Math.min(34, Math.round(w / 11)));
+    }
+
+    function letterPointCount(w) {
+      if (!isMobileLayout()) return 56;
+      return Math.max(16, Math.min(28, Math.round(w / 14)));
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    //  TOP — multi-band triangles + black arrows (from index.html)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    const Index = (() => {
+      const N = 10;
+      const LINE_GAP = 40;
+      const TIMING = { lines: 600, points: 500, mergeStep: 55, arrowSpeed: 280 };
+
+      let scene = null;
+      let phase = 'setup';
+      let animStart = null;
+      let arrowStart = 0;
+      let skipSetup = false;
+
+      function mergeGroupsAnimated(triangleCount) {
+        const steps = [];
+        const finalized = [];
+        let lastKey = '';
+        let t = 0;
+
+        function pushStep(activeEnd) {
+          const groups = finalized.map((g) => ({ ...g }));
+          groups.push({ start: t, end: activeEnd });
+          for (let i = activeEnd + 1; i < triangleCount; i++) groups.push({ start: i, end: i });
+          const key = groups.map((g) => `${g.start}-${g.end}`).join('|');
+          if (key !== lastKey) { steps.push(groups); lastKey = key; }
+        }
+
+        while (t < triangleCount) {
+          let size = 1;
+          let end = t;
+          pushStep(end);
+          while (end < triangleCount - 1 && Math.random() < size / (size + 1)) {
+            size++; end++; pushStep(end);
+          }
+          finalized.push({ start: t, end });
+          t = end + 1;
+        }
+        return { groups: finalized, steps };
+      }
+
+      function groupsToTriangles(groups, yBase, yTop, baseXs) {
+        return groups.map(({ start, end }) => ({
+          yBase, yTop, xLeft: baseXs[start], xRight: baseXs[end + 1],
+        }));
+      }
+
+      function hypotenuseAngle(tri, yBase, yTop) {
+        return Math.atan2(yBase - yTop, tri.xRight - tri.xLeft);
+      }
+
+      function buildArrowPath(yBase, yTop, triangles, width) {
+        const sorted = [...triangles].sort((a, b) => a.xLeft - b.xLeft);
+        const segments = [];
+        const dy = yBase - yTop;
+        let x = 0;
+        while (x < width - 1) {
+          const tri = sorted.find((t) => t.xRight > x + 0.5);
+          const alpha = tri ? hypotenuseAngle(tri, yBase, yTop) : Math.atan2(dy, width - x) * 0.5;
+          const theta = alpha + Math.random() * (Math.PI / 2 - alpha);
+          const dist = dy / Math.sin(theta);
+          segments.push({ x1: x, y1: yBase, x2: x + dist * Math.cos(theta), y2: yTop });
+          x = segments[segments.length - 1].x2;
+        }
+        return segments;
+      }
+
+      function pathLength(segments) {
+        return segments.reduce((sum, s) => sum + Math.hypot(s.x2 - s.x1, s.y2 - s.y1), 0);
+      }
+
+      function pointOnPath(segments, dist) {
+        let remaining = dist;
+        for (const s of segments) {
+          const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+          if (remaining <= len) {
+            const t = len > 0 ? remaining / len : 0;
+            return { x: s.x1 + t * (s.x2 - s.x1), y: s.y1 + t * (s.y2 - s.y1),
+              angle: Math.atan2(s.y2 - s.y1, s.x2 - s.x1) };
+          }
+          remaining -= len;
+        }
+        const last = segments[segments.length - 1];
+        return { x: last.x2, y: last.y2, angle: Math.atan2(last.y2 - last.y1, last.x2 - last.x1) };
+      }
+
+      function trailPoints(segments, dist) {
+        const pts = [];
+        let remaining = dist;
+        for (const s of segments) {
+          const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+          if (remaining <= 0) break;
+          pts.push({ x: s.x1, y: s.y1 });
+          if (remaining <= len) {
+            const t = len > 0 ? remaining / len : 0;
+            pts.push({ x: s.x1 + t * (s.x2 - s.x1), y: s.y1 + t * (s.y2 - s.y1) });
+            return pts;
+          }
+          remaining -= len;
+          pts.push({ x: s.x2, y: s.y2 });
+        }
+        return pts;
+      }
+
+      function buildScene(w, h) {
+        const K = indexPointCount(w);
+        const marginTop = h * 0.12;
+        const contentHeight = h * 0.76;
+        const bandHeight = (N - 1) * LINE_GAP;
+        const bandTop = marginTop + (contentHeight - bandHeight) / 2;
+        const pointSpacing = w / (K - 1);
+        const baseXs = Array.from({ length: K }, (_, i) => i * pointSpacing);
+        const ys = Array.from({ length: N }, (_, i) => bandTop + i * LINE_GAP);
+        const lines = ys.map((y) => ({ y, xs: baseXs }));
+        const rowAnims = [];
+        const finalTriangles = [];
+        const { groups, steps } = mergeGroupsAnimated(K - 1);
+
+        for (let i = 0; i < N - 1; i++) {
+          const yBase = ys[i + 1], yTop = ys[i];
+          const rowTriangles = groupsToTriangles(groups, yBase, yTop, baseXs);
+          rowAnims.push({ yBase, yTop, groups, steps, finalTriangles: rowTriangles });
+          finalTriangles.push(...rowTriangles);
+        }
+
+        const maxMergeSteps = Math.max(steps.length, 1);
+        const mergeStepMs = Math.max(30, Math.min(TIMING.mergeStep, 7000 / maxMergeSteps));
+        const arrowPaths = rowAnims.map((row) => buildArrowPath(row.yBase, row.yTop, row.finalTriangles, w));
+        const maxArrowPathLength = Math.max(...arrowPaths.map(pathLength), 1);
+
+        return {
+          w, h, lines, baseXs, rowAnims, finalTriangles,
+          mergeSteps: maxMergeSteps, mergeStepMs, arrowPaths, maxArrowPathLength,
+        };
+      }
+
+      function computeSetupTimeline(s) {
+        const mergeStart = Math.max(TIMING.lines, TIMING.points);
+        return { mergeStart, mergeSteps: s.mergeSteps, total: mergeStart + s.mergeSteps * s.mergeStepMs };
+      }
+
+      function getSetupState(elapsed, s, timeline) {
+        if (elapsed < timeline.mergeStart) {
+          return {
+            phase: 'intro',
+            lineAlpha: Math.min(1, elapsed / TIMING.lines),
+            pointAlpha: Math.min(1, elapsed / TIMING.points),
+          };
+        }
+        const mergeEnd = timeline.mergeStart + timeline.mergeSteps * s.mergeStepMs;
+        if (elapsed >= mergeEnd) return { phase: 'done', allPoints: true, done: true };
+        const local = elapsed - timeline.mergeStart;
+        const stepIdx = Math.min(Math.floor(local / s.mergeStepMs), s.mergeSteps - 1);
+        return { phase: 'merge', stepIdx, allPoints: true };
+      }
+
+      function getVisibleTriangles(s, state) {
+        if (state.phase === 'intro') return [];
+        const stepIdx = state.phase === 'merge' ? state.stepIdx : s.mergeSteps - 1;
+        const groups = s.rowAnims[0].steps[stepIdx];
+        const tris = [];
+        for (const row of s.rowAnims) tris.push(...groupsToTriangles(groups, row.yBase, row.yTop, s.baseXs));
+        return tris;
+      }
+
+      function getUsedPointsOnLine(triangles, y) {
+        const used = new Set();
+        for (const tri of triangles) {
+          if (tri.yBase === y) { used.add(tri.xLeft); used.add(tri.xRight); }
+          if (tri.yTop === y) used.add(tri.xRight);
+        }
+        return used;
+      }
+
+      function drawParallelLines(width, lines, alpha = 1) {
+        ctx.strokeStyle = `rgba(0, 0, 0, ${0.08 * alpha})`;
+        ctx.lineWidth = 1;
+        for (const line of lines) {
+          ctx.beginPath(); ctx.moveTo(0, line.y); ctx.lineTo(width, line.y); ctx.stroke();
+        }
+      }
+
+      function drawPoints(lines, pointAlpha, usedFilter) {
+        ctx.fillStyle = `rgba(0, 0, 0, ${0.25 * pointAlpha})`;
+        for (const line of lines) {
+          const used = usedFilter ? usedFilter(line.y) : null;
+          for (const x of line.xs) {
+            if (used && !used.has(x)) continue;
+            ctx.beginPath(); ctx.arc(x, line.y, 2, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+      }
+
+      function drawTriangle(tri, fill) {
+        ctx.beginPath();
+        ctx.moveTo(tri.xLeft, tri.yBase);
+        ctx.lineTo(tri.xRight, tri.yBase);
+        ctx.lineTo(tri.xRight, tri.yTop);
+        ctx.closePath();
+        if (fill) { ctx.fillStyle = 'rgba(0, 0, 0, 0.08)'; ctx.fill(); }
+        ctx.strokeStyle = '#000'; ctx.lineWidth = 1; ctx.stroke();
+      }
+
+      function drawOpenArrowhead(x, y, angle, size = 9) {
+        const wing = Math.PI / 7;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x - size * Math.cos(angle - wing), y - size * Math.sin(angle - wing));
+        ctx.moveTo(x, y);
+        ctx.lineTo(x - size * Math.cos(angle + wing), y - size * Math.sin(angle + wing));
+        ctx.stroke();
+      }
+
+      function renderSetup(s, state) {
+        const triangles = state.phase === 'done' ? s.finalTriangles : getVisibleTriangles(s, state);
+        const lineAlpha = state.lineAlpha ?? 1;
+        const pointAlpha = state.pointAlpha ?? 1;
+        const showAllPoints = state.allPoints ?? state.phase === 'intro';
+
+        drawParallelLines(s.w, s.lines, lineAlpha);
+        if (pointAlpha > 0) {
+          drawPoints(s.lines, pointAlpha, showAllPoints ? null : (y) => getUsedPointsOnLine(triangles, y));
+        }
+        for (const tri of triangles) drawTriangle(tri, true);
+      }
+
+      function renderArrows(s, elapsed) {
+        drawParallelLines(s.w, s.lines);
+        for (const tri of s.finalTriangles) drawTriangle(tri, true);
+
+        const dist = elapsed * (TIMING.arrowSpeed / 1000);
+        ctx.strokeStyle = '#000'; ctx.lineWidth = 1; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+
+        for (const segments of s.arrowPaths) {
+          const len = pathLength(segments);
+          const localDist = Math.min(dist, len);
+          if (localDist <= 0) continue;
+          const pts = trailPoints(segments, localDist);
+          if (pts.length >= 2) {
+            ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y);
+            for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+            ctx.stroke();
+          }
+          const head = pointOnPath(segments, localDist);
+          drawOpenArrowhead(head.x, head.y, head.angle);
+        }
+      }
+
+      function render(ts) {
+        if (!scene) return;
+        if (animStart === null) animStart = ts;
+
+        if (phase === 'setup') {
+          const timeline = computeSetupTimeline(scene);
+          const elapsed = skipSetup ? timeline.total : ts - animStart;
+          const state = getSetupState(elapsed, scene, timeline);
+          renderSetup(scene, state);
+          if (skipSetup || state.phase === 'done') {
+            phase = 'arrows';
+            arrowStart = ts;
+            skipSetup = false;
+            renderArrows(scene, 0);
+          }
+        } else if (phase === 'arrows') {
+          renderArrows(scene, ts - arrowStart);
+          if ((ts - arrowStart) * (TIMING.arrowSpeed / 1000) >= scene.maxArrowPathLength) phase = 'done';
+        } else {
+          renderArrows(scene, scene.maxArrowPathLength / (TIMING.arrowSpeed / 1000));
+        }
+      }
+
+      function rebuild(w, h) {
+        scene = buildScene(w, h);
+        phase = 'setup';
+        animStart = null;
+        arrowStart = 0;
+        skipSetup = false;
+      }
+
+      function requestSkipSetup() {
+        if (phase === 'setup') skipSetup = true;
+      }
+
+      function containsY(y) { return y >= 0 && y < (scene?.h ?? 0); }
+
+      return { rebuild, render, requestSkipSetup, containsY };
+    })();
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    //  BOTTOM — filled band + color slashes + interactive line (from letter_a.html)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    const Letter = (() => {
+      const N = 2;
+      const BAND_FRAC = 0.62;
+      const TIMING = { lines: 500, points: 400, mergeStep: 50, arrowDuration: 3200, sweepSpeed: 220 };
+      const MARIO = ['#E52521', '#43B047', '#049CD8'];
+      const PHYS = {
+        samples: 120, stiffness: 0.16, tension: 0.24, damping: 0.86, radius: 72,
+        pull: 0.22, maxDisp: 18, maxVel: 6, kickScale: 0.12,
+        settleStiffness: 0.38, settleTension: 0.36, settleDamping: 0.14, snapThreshold: 0.06,
+      };
+
+      let scene = null;
+      let phase = 'setup';
+      let t0 = null;
+      let arrowT0 = 0;
+      let sweepT0 = 0;
+      let lineDisp, lineVel;
+      let mouse = { x: null, y: null };
+      let lastFrameTs = null;
+      let yOffset = 0;
+
+      function groupsToTris(groups, yBase, yTop, xs) {
+        return groups.map(({ start, end }) => ({
+          yBase, yTop, xLeft: xs[start], xRight: xs[end + 1],
+        }));
+      }
+
+      function mergeSteps(count) {
+        const steps = [];
+        const done = [];
+        let i = 0;
+        let prevKey = '';
+        function snapshot(activeEnd) {
+          const groups = done.map((g) => ({ ...g }));
+          groups.push({ start: i, end: activeEnd });
+          for (let j = activeEnd + 1; j < count; j++) groups.push({ start: j, end: j });
+          const key = groups.map((g) => `${g.start}-${g.end}`).join('|');
+          if (key !== prevKey) { steps.push(groups); prevKey = key; }
+        }
+        while (i < count) {
+          let end = i;
+          snapshot(end);
+          while (end < count - 1 && Math.random() < 0.5) { end++; snapshot(end); }
+          done.push({ start: i, end });
+          i = end + 1;
+        }
+        return { groups: done, steps };
+      }
+
+      function triAtX(sorted, x) {
+        let cur = null;
+        for (const t of sorted) if (x >= t.xLeft - 1e-6 && x <= t.xRight + 1e-6) cur = t;
+        return cur;
+      }
+
+      function nextTri(sorted, cur) {
+        const i = sorted.indexOf(cur);
+        return i >= 0 && i < sorted.length - 1 ? sorted[i + 1] : null;
+      }
+
+      function pointInPoly(x, y, pts) {
+        let inside = false;
+        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+          const xi = pts[i].x, yi = pts[i].y, xj = pts[j].x, yj = pts[j].y;
+          if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+        }
+        return inside;
+      }
+
+      function pointInBlackTri(x, y, t) {
+        if (y < t.yTop - 1e-6 || y > t.yBase + 1e-6) return false;
+        if (x < t.xLeft - 1e-6 || x > t.xRight + 1e-6) return false;
+        const xHyp = t.xLeft + (y - t.yBase) / (t.yTop - t.yBase) * (t.xRight - t.xLeft);
+        return x >= xHyp - 1e-6;
+      }
+
+      function classifyAt(s, x, y) {
+        for (const lane of s.arrowLanes) {
+          for (const seg of lane.segs) {
+            if (seg.region && pointInPoly(x, y, seg.region.pts)) return 'color';
+          }
+        }
+        for (const t of s.allTris) if (pointInBlackTri(x, y, t)) return 'black';
+        return 'none';
+      }
+
+      function slashRegion(x1, xTop, yBase, yTop, sorted) {
+        const cur = triAtX(sorted, x1);
+        if (!cur) return null;
+        const xR = cur.xRight;
+        if (xTop <= xR + 1e-6) return null;
+        return {
+          pts: [{ x: xR, y: yBase }, { x: xTop, y: yBase }, { x: xTop, y: yTop }, { x: xR, y: yTop }],
+          color: MARIO[Math.floor(Math.random() * MARIO.length)],
+        };
+      }
+
+      function arrowPath(yBase, yTop, tris, width) {
+        const sorted = [...tris].sort((a, b) => a.xLeft - b.xLeft);
+        const segs = [];
+        const dy = yBase - yTop;
+        let x = 0;
+        while (x < width - 1) {
+          const cur = triAtX(sorted, x);
+          if (!cur) break;
+          const nxt = nextTri(sorted, cur);
+          const thetaMax = Math.atan2(dy, cur.xRight - x);
+          const thetaMin = nxt ? Math.atan2(dy, nxt.xRight - x) : Math.atan2(dy, width - x);
+          const lo = Math.min(thetaMin, thetaMax);
+          const hi = Math.max(thetaMin, thetaMax);
+          const xTop = x + dy / Math.tan(lo + Math.random() * (hi - lo));
+          segs.push({ x1: x, y1: yBase, x2: xTop, y2: yTop, region: slashRegion(x, xTop, yBase, yTop, sorted) });
+          x = xTop;
+        }
+        return segs;
+      }
+
+      function segLen(s) { return Math.hypot(s.x2 - s.x1, s.y2 - s.y1); }
+      function pathLen(segs) { return segs.reduce((n, s) => n + segLen(s), 0); }
+
+      function initLinePhysics() {
+        lineDisp = new Float32Array(PHYS.samples);
+        lineVel = new Float32Array(PHYS.samples);
+      }
+
+      function xAtSample(i, w) { return (i / (PHYS.samples - 1)) * w; }
+      function lineYAt(s, i, displacements) { return s.yMid + (displacements ? displacements[i] : 0); }
+
+      function updateLinePhysics(s, dt) {
+        const n = PHYS.samples;
+        const cap = Math.min(dt, 32) / 16.666;
+        const settling = mouse.x === null || Math.abs(mouse.y - s.yMid) > PHYS.radius * 1.25;
+        const stiff = settling ? PHYS.settleStiffness : PHYS.stiffness;
+        const tension = settling ? PHYS.settleTension : PHYS.tension;
+        const damp = settling ? PHYS.settleDamping : PHYS.damping;
+
+        for (let i = 0; i < n; i++) {
+          let force = -lineDisp[i] * stiff;
+          if (i > 0) force += (lineDisp[i - 1] - lineDisp[i]) * tension;
+          if (i < n - 1) force += (lineDisp[i + 1] - lineDisp[i]) * tension;
+          if (!settling) {
+            const x = xAtSample(i, s.w);
+            const dy = mouse.y - s.yMid - lineDisp[i];
+            const dist = Math.hypot(mouse.x - x, dy);
+            if (dist < PHYS.radius) force += dy * PHYS.pull * ((1 - dist / PHYS.radius) ** 2);
+          }
+          lineVel[i] = (lineVel[i] + force * cap) * damp;
+          lineDisp[i] += lineVel[i] * cap;
+          lineVel[i] = Math.max(-PHYS.maxVel, Math.min(PHYS.maxVel, lineVel[i]));
+          lineDisp[i] = Math.max(-PHYS.maxDisp, Math.min(PHYS.maxDisp, lineDisp[i]));
+          if (settling && Math.abs(lineDisp[i]) < PHYS.snapThreshold && Math.abs(lineVel[i]) < PHYS.snapThreshold) {
+            lineDisp[i] = 0; lineVel[i] = 0;
+          }
+        }
+      }
+
+      function buildScene(w, h) {
+        const K = letterPointCount(w);
+        const span = h * BAND_FRAC;
+        const top = (h - span) / 2;
+        const xs = Array.from({ length: K }, (_, i) => (i / (K - 1)) * w);
+        const ys = [top, top + span];
+        const lines = ys.map((y) => ({ y, xs }));
+        const rows = [];
+        const allTris = [];
+
+        for (let i = 0; i < N - 1; i++) {
+          const yTop = ys[i], yBase = ys[i + 1];
+          const { groups, steps } = mergeSteps(K - 1);
+          const final = groupsToTris(groups, yBase, yTop, xs);
+          rows.push({ yTop, yBase, steps, final });
+          allTris.push(...final);
+        }
+
+        const maxSteps = Math.max(...rows.map((r) => r.steps.length), 1);
+        const mergeMs = Math.max(30, Math.min(TIMING.mergeStep, 5500 / maxSteps));
+        const mergeStart = Math.max(TIMING.lines, TIMING.points);
+        const setupTotal = mergeStart + maxSteps * mergeMs;
+        const paths = rows.map((r) => arrowPath(r.yBase, r.yTop, r.final, w));
+        const laneCount = paths.length;
+        const arrowLanes = paths.map((segs, i) => {
+          const slowness = laneCount > 1 ? 4 - (3 * i) / (laneCount - 1) : 1;
+          return { segs, len: pathLen(segs), slowness };
+        });
+        const maxWeightedLen = Math.max(...arrowLanes.map((l) => l.len * l.slowness), 1);
+        const baseSpeed = maxWeightedLen / (TIMING.arrowDuration / 1000);
+        for (const lane of arrowLanes) lane.speed = baseSpeed / lane.slowness;
+
+        return {
+          w, h, lines, xs, rows, allTris,
+          yMid: (rows[0].yTop + rows[0].yBase) / 2,
+          mergeStart, mergeMs, maxSteps, setupTotal,
+          arrowLanes, maxArrowMs: TIMING.arrowDuration,
+          sweepMs: (w / TIMING.sweepSpeed) * 1000,
+        };
+      }
+
+      function drawLines(w, lines, a = 1) {
+        ctx.strokeStyle = `rgba(0,0,0,${0.08 * a})`;
+        ctx.lineWidth = 1;
+        for (const l of lines) {
+          ctx.beginPath(); ctx.moveTo(0, l.y); ctx.lineTo(w, l.y); ctx.stroke();
+        }
+      }
+
+      function drawTri(t, fill) {
+        ctx.beginPath();
+        ctx.moveTo(t.xLeft, t.yBase); ctx.lineTo(t.xRight, t.yBase); ctx.lineTo(t.xRight, t.yTop);
+        ctx.closePath();
+        if (fill) { ctx.fillStyle = '#000'; ctx.fill(); }
+        ctx.strokeStyle = '#000'; ctx.lineWidth = 1; ctx.stroke();
+      }
+
+      function drawArrowHead(x, y, a, size = 9, color = '#fff') {
+        const wing = Math.PI / 7;
+        ctx.strokeStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x - size * Math.cos(a - wing), y - size * Math.sin(a - wing));
+        ctx.moveTo(x, y);
+        ctx.lineTo(x - size * Math.cos(a + wing), y - size * Math.sin(a + wing));
+        ctx.stroke();
+      }
+
+      function drawCompletedRegions(segs, dist) {
+        let rem = dist;
+        for (const s of segs) {
+          const len = segLen(s);
+          if (rem < len) break;
+          if (s.region) {
+            ctx.beginPath();
+            ctx.moveTo(s.region.pts[0].x, s.region.pts[0].y);
+            for (let i = 1; i < s.region.pts.length; i++) ctx.lineTo(s.region.pts[i].x, s.region.pts[i].y);
+            ctx.closePath();
+            ctx.fillStyle = s.region.color;
+            ctx.fill();
+          }
+          rem -= len;
+        }
+      }
+
+      function drawWhiteLine(s, endX, displacements) {
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 1;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        const n = PHYS.samples;
+        for (let i = 1; i < n; i++) {
+          const x0 = xAtSample(i - 1, s.w);
+          const x1 = xAtSample(i, s.w);
+          if (x0 > endX + 1e-6) break;
+          const clipX1 = Math.min(x1, endX);
+          const t1 = x1 > x0 ? (clipX1 - x0) / (x1 - x0) : 0;
+          const y0 = lineYAt(s, i - 1, displacements);
+          const y1 = y0 + (lineYAt(s, i, displacements) - y0) * t1;
+          const mx = (x0 + clipX1) * 0.5;
+          const my = (y0 + y1) * 0.5;
+          if (classifyAt(s, mx, my) !== 'black') continue;
+          ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(clipX1, y1); ctx.stroke();
+        }
+      }
+
+      function renderFillLayer(s, elapsedMs, drawWhite = null) {
+        drawLines(s.w, s.lines);
+        for (const t of s.allTris) drawTri(t, true);
+        if (drawWhite) drawWhite();
+        for (const lane of s.arrowLanes) {
+          const d = Math.min(elapsedMs * (lane.speed / 1000), lane.len);
+          if (d > 0) drawCompletedRegions(lane.segs, d);
+        }
+      }
+
+      function setupState(s, elapsed) {
+        if (elapsed < s.mergeStart) return { intro: true, lineA: Math.min(1, elapsed / TIMING.lines), tris: [] };
+        if (elapsed >= s.setupTotal) return { done: true, tris: s.allTris };
+        const step = Math.floor((elapsed - s.mergeStart) / s.mergeMs);
+        const tris = s.rows.flatMap((r) =>
+          groupsToTris(r.steps[Math.min(step, r.steps.length - 1)], r.yBase, r.yTop, s.xs));
+        return { tris, lineA: 1 };
+      }
+
+      function renderSetup(s, st) {
+        drawLines(s.w, s.lines, st.lineA ?? 1);
+        for (const t of st.tris) drawTri(t, true);
+      }
+
+      function render(ts, dt) {
+        if (!scene) return;
+        if (t0 === null) t0 = ts;
+
+        if (phase === 'setup') {
+          const st = setupState(scene, ts - t0);
+          renderSetup(scene, st);
+          if (st.done) { phase = 'arrows'; arrowT0 = ts; }
+        } else if (phase === 'arrows') {
+          renderFillLayer(scene, ts - arrowT0);
+          if (ts - arrowT0 >= scene.maxArrowMs) { phase = 'sweep'; sweepT0 = ts; }
+        } else if (phase === 'sweep') {
+          const elapsed = ts - sweepT0;
+          const sweepX = Math.min(elapsed * (TIMING.sweepSpeed / 1000), scene.w);
+          renderFillLayer(scene, scene.maxArrowMs, () => {
+            drawWhiteLine(scene, sweepX, null);
+            if (sweepX > 0 && sweepX < scene.w - 0.5 && classifyAt(scene, sweepX, scene.yMid) === 'black') {
+              drawArrowHead(sweepX, scene.yMid, 0);
+            }
+          });
+          if (elapsed >= scene.sweepMs) { phase = 'done'; initLinePhysics(); }
+        } else {
+          updateLinePhysics(scene, dt);
+          renderFillLayer(scene, scene.maxArrowMs, () => drawWhiteLine(scene, scene.w, lineDisp));
+        }
+      }
+
+      function rebuild(w, h, offset) {
+        scene = buildScene(w, h);
+        yOffset = offset;
+        phase = 'setup';
+        t0 = null;
+        arrowT0 = 0;
+        sweepT0 = 0;
+        lastFrameTs = null;
+        mouse.x = null;
+        mouse.y = null;
+        initLinePhysics();
+      }
+
+      function skipToEnd() {
+        if (phase === 'done') return;
+        phase = 'done';
+        initLinePhysics();
+      }
+
+      function handleMouseMove(x, globalY) {
+        const localY = globalY - yOffset;
+        if (localY < 0 || localY > scene.h || phase !== 'done') {
+          mouse.x = null;
+          mouse.y = null;
+          return;
+        }
+        if (mouse.y !== null && scene) {
+          const midY = scene.yMid;
+          if ((mouse.y - midY) * (localY - midY) < 0) {
+            const idx = Math.round((x / scene.w) * (PHYS.samples - 1));
+            const kick = Math.max(-PHYS.maxVel, Math.min(PHYS.maxVel, (localY - mouse.y) * PHYS.kickScale));
+            lineVel[idx] += kick;
+            if (idx > 0) lineVel[idx - 1] += kick * 0.4;
+            if (idx < PHYS.samples - 1) lineVel[idx + 1] += kick * 0.4;
+          }
+        }
+        mouse.x = x;
+        mouse.y = localY;
+      }
+
+      function handleMouseLeave() {
+        mouse.x = null;
+        mouse.y = null;
+      }
+
+      function containsY(globalY) {
+        const localY = globalY - yOffset;
+        return localY >= 0 && localY < (scene?.h ?? 0);
+      }
+
+      function setLastFrameTs(ts) { lastFrameTs = ts; }
+      function getDt(ts) {
+        const dt = lastFrameTs === null ? 16.666 : ts - lastFrameTs;
+        lastFrameTs = ts;
+        return dt;
+      }
+
+      return {
+        rebuild, render, skipToEnd, handleMouseMove, handleMouseLeave,
+        containsY, getDt, setLastFrameTs,
+      };
+    })();
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    //  Combined loop
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    let vw = 0, vh = 0, topH = 0, botH = 0, raf = null;
+
+    function layout() {
+      vw = window.innerWidth;
+      vh = window.innerHeight;
+      topH = Math.round(vh * LAYOUT.topFrac);
+      botH = vh - topH;
+    }
+
+    function setupCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = vw * dpr;
+      canvas.height = vh * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function drawDivider() {
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.12)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, topH + 0.5);
+      ctx.lineTo(vw, topH + 0.5);
+      ctx.stroke();
+    }
+
+    function frame(ts) {
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, vw, vh);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, vw, topH);
+      ctx.clip();
+      Index.render(ts);
+      ctx.restore();
+
+      ctx.save();
+      ctx.translate(0, topH);
+      ctx.beginPath();
+      ctx.rect(0, 0, vw, botH);
+      ctx.clip();
+      const dt = Letter.getDt(ts);
+      Letter.render(ts, dt);
+      ctx.restore();
+
+      drawDivider();
+      raf = requestAnimationFrame(frame);
+    }
+
+    function restart() {
+      if (raf) cancelAnimationFrame(raf);
+      layout();
+      setupCanvas();
+      Index.rebuild(vw, topH);
+      Letter.rebuild(vw, botH, topH);
+      Letter.setLastFrameTs(null);
+      raf = requestAnimationFrame(frame);
+    }
+
+    canvas.addEventListener('click', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const y = e.clientY - rect.top;
+      if (y < topH) Index.requestSkipSetup();
+      else Letter.skipToEnd();
+    });
+
+    canvas.addEventListener('mousemove', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      Letter.handleMouseMove(e.clientX - rect.left, e.clientY - rect.top);
+    });
+
+    canvas.addEventListener('mouseleave', () => Letter.handleMouseLeave());
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') {
+        e.preventDefault();
+        Index.requestSkipSetup();
+        Letter.skipToEnd();
+      } else if (e.code === 'KeyR') {
+        e.preventDefault();
+        restart();
+      }
+    });
+
+    window.addEventListener('resize', restart);
+    restart();
+  </script>
+</body>
+</html>

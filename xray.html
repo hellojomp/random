@@ -1,0 +1,1735 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>xray</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #ffffff; }
+  canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+  #collision-screen {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 100000;
+    background: #ffffff;
+    padding: clamp(24px, 5vw, 64px);
+    overflow: auto;
+    user-select: text;
+    cursor: text;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    color: #111;
+    line-height: 1.5;
+  }
+  #collision-screen.visible { display: block; }
+  #collision-screen h1 {
+    font-family: "Press Start 2P", monospace;
+    font-size: clamp(14px, 2.2vw, 22px);
+    line-height: 1.6;
+    margin-bottom: 24px;
+    max-width: 52em;
+  }
+  #collision-screen p { max-width: 42em; margin-bottom: 20px; font-size: 14px; }
+  #collision-screen a { color: #0a58ca; }
+  #collision-screen .field { margin-bottom: 18px; max-width: 56em; }
+  #collision-screen .label {
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #666;
+    margin-bottom: 6px;
+  }
+  #collision-screen .value {
+    display: block;
+    padding: 12px 14px;
+    background: #f4f4f4;
+    border: 1px solid #ddd;
+    word-break: break-all;
+    user-select: all;
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<div id="collision-screen" hidden>
+  <h1>SHA-256 collision found</h1>
+  <p>Two different inputs produced the same SHA-256 hash. Select and copy the values below, then email them to
+    <a id="collision-mail" href="mailto:hello@hellojomp.com">hellojomp.com</a>.</p>
+  <div class="field">
+    <div class="label">Hash</div>
+    <pre class="value" data-hash></pre>
+  </div>
+  <div class="field">
+    <div class="label">Input A</div>
+    <pre class="value" data-a></pre>
+  </div>
+  <div class="field">
+    <div class="label">Input B</div>
+    <pre class="value" data-b></pre>
+  </div>
+</div>
+<canvas id="x"></canvas>
+<script>
+"use strict";
+
+const canvas = document.getElementById('x');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+const COL = {
+  film:    '8, 14, 18',
+  green:   '124, 255, 176',
+  blue:    '111, 211, 255',
+  bone:    '226, 255, 255',
+  amber:   '255, 196, 120',
+  red:     '255, 96, 96',
+  dim:     '120, 170, 180',
+  tag:     '124, 255, 176',
+  attr:    '111, 211, 255',
+  str:     '255, 196, 120',
+  comment: '80, 110, 120',
+  punct:   '160, 200, 210'
+};
+const FONT = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
+
+let SEED = (Date.now() ^ (Math.random() * 0xffffffff)) >>> 0;
+function rnd() {
+  SEED ^= SEED << 13; SEED >>>= 0;
+  SEED ^= SEED >> 17;
+  SEED ^= SEED << 5;  SEED >>>= 0;
+  return SEED / 4294967296;
+}
+function rrange(a, b) { return a + (b - a) * rnd(); }
+
+const T0 = performance.now();
+const state = {
+  vw: 0, vh: 0, dpr: 1,
+  mouse: { x: -1, y: -1, px: -1, py: -1, speed: 0, trail: [], path: [], lastMove: 0, intent: 'dormant', inside: false },
+  clicks: [],
+  keys: { lastTime: 0, count: 0 },
+  wheel: { energy: 0, attempts: 0 },
+  frame: { count: 0, last: T0, delta: 16.7, fps: 0, fpsHist: [] },
+  firstMove: 0, lastActive: T0, idle: 0,
+  vis: { state: document.visibilityState, focus: document.hasFocus(), blurCount: 0 },
+  scanIntensity: 1,
+  errors: [],
+  eventLog: [],
+  htmlSource: '',
+  htmlLines: [],
+  htmlScroll: 0,
+  revealAlpha: 0,
+  exitIntent: { score: 0, signals: [] },
+  exit: { peak: 0, smoothed: 0, lastExitAt: 0 },
+  geo: {
+    loading: true, ip: null, city: null, region: null, country: null,
+    countryCode: null, lat: null, lon: null, org: null, error: null
+  },
+  compute: {
+    attempts: 0, hps: 0, cpuDuty: 0, bestZeros: 0,
+    collision: null, threads: 1, cores: 1, tickMs: 0,
+    workerMs: null, coreDuty: [], coreDutySmooth: []
+  }
+};
+
+/* --- interaction topology field (viewport → terrain grid) ------------------ */
+const TOPO_GW = 44, TOPO_GH = 30;
+const topo = {
+  dwell: new Float32Array(TOPO_GW * TOPO_GH), // cumulative ms spent in cell
+  cut: new Float32Array(TOPO_GW * TOPO_GH),
+  crater: new Float32Array(TOPO_GW * TOPO_GH)
+};
+
+function topoIdx(gx, gy) { return gy * TOPO_GW + gx; }
+function topoHeightAt(gx, gy) {
+  if (gx < 0 || gy < 0 || gx >= TOPO_GW || gy >= TOPO_GH) return 0;
+  const i = topoIdx(gx, gy);
+  return topo.dwell[i] / 800 - topo.cut[i] - topo.crater[i] * 1.4;
+}
+function viewportToTopo(x, y) {
+  return {
+    gx: Math.max(0, Math.min(TOPO_GW - 1, Math.floor(x / state.vw * TOPO_GW))),
+    gy: Math.max(0, Math.min(TOPO_GH - 1, Math.floor(y / state.vh * TOPO_GH)))
+  };
+}
+function stampTopo(gx, gy, arr, amount, r) {
+  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+    const nx = gx + dx, ny = gy + dy;
+    if (nx < 0 || ny < 0 || nx >= TOPO_GW || ny >= TOPO_GH) continue;
+    const d = Math.hypot(dx, dy);
+    if (d > r) continue;
+    const fall = 1 - d / (r + 0.01);
+    arr[topoIdx(nx, ny)] += amount * fall;
+  }
+}
+function stampCrater(x, y) {
+  traceCall('stampCrater');
+  const { gx, gy } = viewportToTopo(x, y);
+  stampTopo(gx, gy, topo.crater, 1.2, 3);
+}
+function cutChannel(gx0, gy0, gx1, gy1) {
+  const steps = Math.max(Math.abs(gx1 - gx0), Math.abs(gy1 - gy0), 1);
+  for (let s = 0; s <= steps; s++) {
+    const t = s / steps;
+    const gx = Math.round(gx0 + (gx1 - gx0) * t);
+    const gy = Math.round(gy0 + (gy1 - gy0) * t);
+    stampTopo(gx, gy, topo.cut, 0.35, 1);
+  }
+}
+let lastTopoGx = -1, lastTopoGy = -1;
+
+function updateTopology(dt) {
+  traceCall('updateTopology');
+  const m = state.mouse;
+  if (m.inside && m.x >= 0) {
+    const { gx, gy } = viewportToTopo(m.x, m.y);
+    if (m.speed < 120) stampTopo(gx, gy, topo.dwell, dt, 2);
+    else if (m.speed > 350 && lastTopoGx >= 0)
+      cutChannel(lastTopoGx, lastTopoGy, gx, gy);
+    lastTopoGx = gx; lastTopoGy = gy;
+  }
+  const settle = state.idle > 2000 ? 0.004 : 0.001;
+  for (let i = 0; i < topo.cut.length; i++) {
+    topo.cut[i] = Math.max(0, topo.cut[i] * (1 - settle * 0.7));
+    topo.crater[i] = Math.max(0, topo.crater[i] * (1 - settle * 0.5));
+  }
+}
+
+/* imaginary off-screen ✕ control — top-right beyond the inner window */
+function offScreenCloseTarget() {
+  return { x: state.vw + 90, y: -55 };
+}
+function trajectoryToClose(m) {
+  const tgt = offScreenCloseTarget();
+  const tx = tgt.x - m.x, ty = tgt.y - m.y;
+  const tlen = Math.hypot(tx, ty) || 1;
+  const vx = m.x - m.px, vy = m.y - m.py;
+  const spd = Math.hypot(vx, vy);
+  if (spd < 0.4) return { align: 0, corner: 0 };
+  const corner = Math.pow(m.x / state.vw, 1.15) * Math.pow(Math.max(0, 1 - m.y / state.vh), 1.15);
+  const align = vx / spd * tx / tlen + vy / spd * ty / tlen;
+  return { align, corner };
+}
+function latchExitPeak(boost) {
+  traceCall('latchExitPeak');
+  state.exit.peak = Math.max(state.exit.peak, Math.min(1, boost));
+  state.exit.lastExitAt = performance.now();
+}
+
+function computeExitIntent() {
+  traceCall('computeExitIntent');
+  const m = state.mouse;
+  const signals = [];
+  let live = 0;
+
+  if (m.inside && m.x >= 0 && m.px >= 0) {
+    const { align, corner } = trajectoryToClose(m);
+    live = corner * 0.78;
+    if (align > 0) {
+      live += align * 0.28;
+      if (align > 0.55 && corner > 0.4) live = Math.max(live, 0.85);
+      if (align > 0.65) signals.push('vector → off-screen ✕');
+    }
+    if (corner > 0.6) signals.push('top-right inner window');
+    live = Math.min(1, live);
+    if (live > 0.72) latchExitPeak(live);
+  } else {
+    // cursor left — decay peak slowly, stay elevated for a long tail
+    state.exit.peak *= 0.99965;
+    live = state.exit.peak;
+    if (state.exit.peak > 0.4) signals.push('off-screen exit trajectory latched');
+  }
+
+  const target = m.inside
+    ? Math.max(live, state.exit.peak * 0.35)
+    : Math.max(live, state.exit.peak * 0.97);
+  state.exit.smoothed += (target - state.exit.smoothed) * (m.inside ? 0.08 : 0.025);
+  return { score: Math.min(1, state.exit.smoothed), signals: signals.slice(0, 4) };
+}
+
+function loadGeo() {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const tzOff = -new Date().getTimezoneOffset() / 60;
+  state.geo.timezone = tz;
+  state.geo.tzOffset = tzOff;
+  fetch('https://ipapi.co/json/')
+    .then(r => r.ok ? r.json() : Promise.reject('blocked'))
+    .then(d => {
+      state.geo.loading = false;
+      state.geo.ip = d.ip;
+      state.geo.city = d.city;
+      state.geo.region = d.region;
+      state.geo.country = d.country_name;
+      state.geo.countryCode = d.country_code;
+      state.geo.lat = d.latitude;
+      state.geo.lon = d.longitude;
+      state.geo.org = d.org;
+      logEvent('geo: ' + (d.city || '?') + ', ' + (d.country_code || '?'));
+    })
+    .catch(() => {
+      state.geo.loading = false;
+      state.geo.error = 'ip lookup sealed';
+      logEvent('geo: timezone only');
+    });
+}
+
+/* --- EAT COMPUTE: SHA-256 collision search -------------------------------- */
+let computeStats = { windowStart: performance.now(), windowAttempts: 0, windowMs: 0 };
+const computeWorkers = [];
+const COMPUTE_DISPLAY_CORES = 8;
+
+const COMPUTE_WORKER = `
+let nonce = 0;
+const seen = new Map();
+const SEEN_MAX = 120000;
+let best = 0;
+onmessage = async (e) => {
+  if (e.data && e.data.seed != null) nonce = e.data.seed;
+  const enc = new TextEncoder();
+  while (true) {
+    const batch = 200;
+    const t0 = performance.now();
+    let collision = null;
+    for (let i = 0; i < batch; i++) {
+      const input = 'xray-' + nonce++;
+      const buf = await crypto.subtle.digest('SHA-256', enc.encode(input));
+      const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+      let z = 0;
+      while (z < hex.length && hex[z] === '0') z++;
+      if (z > best) best = z;
+      const prev = seen.get(hex);
+      if (prev && prev !== input) {
+        collision = { a: prev, b: input, hash: hex };
+      } else if (!prev) {
+        if (seen.size >= SEEN_MAX) seen.clear();
+        seen.set(hex, input);
+      }
+    }
+    postMessage({ batch, dt: performance.now() - t0, best, collision });
+  }
+};
+`;
+
+async function sha256Hex(str) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifySha256Collision(hit) {
+  if (!hit || hit.a === hit.b) return false;
+  const ha = await sha256Hex(hit.a);
+  const hb = await sha256Hex(hit.b);
+  return ha === hb && ha === hit.hash;
+}
+
+function stopComputeWorkers() {
+  computeWorkers.forEach(w => w.terminate());
+  computeWorkers.length = 0;
+}
+
+function showCollisionScreen(hit) {
+  stopComputeWorkers();
+  const el = document.getElementById('collision-screen');
+  el.querySelector('[data-hash]').textContent = hit.hash;
+  el.querySelector('[data-a]').textContent = hit.a;
+  el.querySelector('[data-b]').textContent = hit.b;
+  const body = 'SHA-256 collision found\n\nHash:\n' + hit.hash + '\n\nInput A:\n' + hit.a + '\n\nInput B:\n' + hit.b;
+  const mail = el.querySelector('#collision-mail');
+  mail.href = 'mailto:hello@hellojomp.com?subject=' + encodeURIComponent('SHA-256 collision') +
+    '&body=' + encodeURIComponent(body);
+  el.hidden = false;
+  el.classList.add('visible');
+  canvas.style.visibility = 'hidden';
+  document.body.style.overflow = 'auto';
+  logEvent('collision screen shown');
+}
+
+function startComputeWorkers() {
+  const n = Math.min(navigator.hardwareConcurrency || 4, 8);
+  const cores = navigator.hardwareConcurrency || 4;
+  const c = state.compute;
+  c.threads = n;
+  c.cores = cores;
+  c.workerMs = new Float64Array(n);
+  c.coreDuty = new Array(cores).fill(0);
+  c.coreDutySmooth = new Array(cores).fill(0);
+  const blob = new Blob([COMPUTE_WORKER], { type: 'application/javascript' });
+  for (let i = 0; i < n; i++) {
+    const w = new Worker(URL.createObjectURL(blob));
+    computeWorkers.push(w);
+    const idx = i;
+    w.postMessage({ seed: i * 1e9 });
+    w.onmessage = (e) => {
+      const d = e.data;
+      c.attempts += d.batch;
+      c.workerMs[idx] += d.dt;
+      c.tickMs += d.dt;
+      c.bestZeros = Math.max(c.bestZeros, d.best);
+      if (d.collision && !c.collision) {
+        verifySha256Collision(d.collision).then((ok) => {
+          if (ok && !c.collision) {
+            c.collision = d.collision;
+            showCollisionScreen(d.collision);
+            logEvent('sha-256 collision verified');
+          }
+        });
+      }
+    };
+  }
+  const compWin = windows.find(w => w.code === 7);
+  if (compWin && !compWin.userSized) compWin.fh = idealComputeFh(c.threads);
+}
+
+function updateComputeStats(now) {
+  traceCall('updateComputeStats');
+  const c = state.compute;
+  const elapsed = now - computeStats.windowStart;
+  if (elapsed < 900) return;
+  c.hps = Math.round((c.attempts - computeStats.windowAttempts) / (elapsed / 1000));
+  let total = 0;
+  for (let i = 0; i < c.threads; i++) {
+    const raw = Math.min(100, (c.workerMs[i] / elapsed) * 100);
+    c.coreDutySmooth[i] = c.coreDutySmooth[i] * 0.3 + raw * 0.7;
+    c.coreDuty[i] = c.coreDutySmooth[i];
+    total += c.coreDuty[i];
+  }
+  c.cpuDuty = Math.round(total / c.threads);
+  computeStats.windowStart = now;
+  computeStats.windowAttempts = c.attempts;
+  for (let i = 0; i < c.threads; i++) c.workerMs[i] = 0;
+  c.tickMs = 0;
+}
+
+function cpuBarColor(pct) {
+  if (pct > 85) return COL.red;
+  if (pct > 60) return COL.amber;
+  if (pct > 25) return COL.green;
+  return COL.blue;
+}
+
+function drawCpuBar(bx, by, bw, bh, pct, ea) {
+  ctx.strokeStyle = 'rgba(' + COL.dim + ',' + (0.45 * ea) + ')';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+  const fill = Math.max(0, Math.min(bw - 2, (pct / 100) * (bw - 2)));
+  if (fill > 0) {
+    const col = cpuBarColor(pct);
+    ctx.fillStyle = 'rgba(' + col + ',' + (0.55 * ea) + ')';
+    ctx.fillRect(bx + 1, by + 1, fill, bh - 2);
+  }
+}
+
+function idealComputeFh(threads) {
+  const rows = Math.min(COMPUTE_DISPLAY_CORES, threads);
+  const px = 26 + 1 + 13 + 12 + 2 + rows * 12 + 4;
+  return Math.min(0.28, Math.max(0.15, px / Math.max(480, state.vh)));
+}
+
+function drawComputePanel(p) {
+  const c = state.compute;
+  const ea = p.ea;
+  const x = p.x + 10, w = p.w - 20;
+  let y = p.inner + 1;
+
+  text('sha-256 collision search  ' + c.attempts.toLocaleString() + '  ·  ' + c.hps.toLocaleString() + ' H/s  ·  best ' + c.bestZeros + ' zero',
+    x, y, COL.bone + '', 9, 0);
+  y += 13;
+
+  const summaryH = 12;
+  text('Cpu(s)', x, y, COL.dim + '', 9, 0);
+  drawCpuBar(x + 34, y + 1, w - 78, summaryH - 2, c.cpuDuty, ea);
+  text(c.cpuDuty.toFixed(1) + '%', x + w - 40, y, COL.bone + '', 9, 0);
+  y += summaryH + 2;
+
+  const shown = Math.min(COMPUTE_DISPLAY_CORES, c.threads);
+  const rowH = 12;
+
+  for (let i = 0; i < shown; i++) {
+    const cy = y + i * rowH;
+    const pct = c.coreDuty[i] || 0;
+    text(String(i), x, cy, COL.bone + '', 9, 0);
+    drawCpuBar(x + 14, cy + 1, w - 48, rowH - 3, pct, ea);
+    text(pct.toFixed(1) + '%', x + w - 32, cy, COL.bone + '', 8, 0);
+  }
+}
+
+/* --- sizing ---------------------------------------------------------------- */
+function resize() {
+  state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+  state.vw = window.innerWidth;
+  state.vh = window.innerHeight;
+  canvas.width = Math.floor(state.vw * state.dpr);
+  canvas.height = Math.floor(state.vh * state.dpr);
+  ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+}
+
+/* --- mIRC-style event log -------------------------------------------------- */
+function logEvent(msg) {
+  traceCall('logEvent');
+  state.eventLog.push({ msg, t: performance.now(), flash: 1 });
+  if (state.eventLog.length > 48) state.eventLog.shift();
+}
+let lastMoveLog = 0;
+function maybeLogMove() {
+  traceCall('maybeLogMove');
+  const now = performance.now();
+  if (now - lastMoveLog > 800) {
+    lastMoveLog = now;
+    logEvent('pointermove @ ' + Math.round(state.mouse.x) + ',' + Math.round(state.mouse.y));
+  }
+}
+
+function markActive() { traceCall('markActive'); state.lastActive = performance.now(); }
+
+window.addEventListener('resize', () => {
+  resize();
+  const compWin = windows.find(w => w.code === 7);
+  if (compWin && !compWin.userSized) compWin.fh = idealComputeFh(state.compute.threads);
+  logEvent('resize → ' + state.vw + '×' + state.vh);
+});
+window.addEventListener('pointermove', (e) => {
+  const m = state.mouse;
+  m.px = m.x; m.py = m.y;
+  m.x = e.clientX; m.y = e.clientY; m.inside = true;
+  const now = performance.now();
+  const dt = Math.max(1, now - m.lastMove);
+  const dist = Math.hypot(m.x - (m.px < 0 ? m.x : m.px), m.y - (m.py < 0 ? m.y : m.py));
+  m.speed = m.speed * 0.7 + (dist / dt) * 1000 * 0.3;
+  m.lastMove = now;
+  m.trail.push({ x: m.x, y: m.y, t: now });
+  if (m.trail.length > 220) m.trail.shift();
+  const last = m.path[m.path.length - 1];
+  if (!last || Math.hypot(m.x - last.x, m.y - last.y) > 1.2)
+    m.path.push({ x: m.x, y: m.y });
+  if (state.firstMove === 0) { state.firstMove = now - T0; logEvent('first movement detected'); }
+  markActive();
+  maybeLogMove();
+});
+window.addEventListener('pointerleave', () => {
+  const m = state.mouse;
+  const { align, corner } = trajectoryToClose(m);
+  let boost = corner * 0.55 + Math.max(0, align) * 0.45;
+  const vx = m.x - m.px, vy = m.y - m.py;
+  if ((m.y < 14 || m.x > state.vw - 14) && (align > 0.25 || corner > 0.45))
+    boost = Math.max(boost, 0.92);
+  if (corner > 0.45 && vx > 0 && vy < 0) boost = Math.max(boost, 0.97);
+  latchExitPeak(boost);
+  m.inside = false;
+  logEvent('pointer left viewport');
+});
+
+let dragWin = null;
+let resizeWin = null, resizeCorner = null, resizeStart = null;
+let hoverResize = null;
+const dragOff = { x: 0, y: 0 };
+const CORNER_HIT = 14;
+const MIN_WIN_W = 120;
+const MIN_WIN_H = 72;
+
+function getWinFw(w) { return w.userFw != null ? w.userFw : w.fw; }
+function getWinFh(w) { return w.userFh != null ? w.userFh : w.fh; }
+function applyWinSize(w) {
+  w.w = getWinFw(w) * state.vw;
+  w.h = getWinFh(w) * state.vh;
+}
+
+function cornerHitAt(px, py) {
+  const vis = windows.filter(w => w.alpha > 0.05 && !w.closed && w._x != null);
+  vis.sort((a, b) => b.z - a.z);
+  for (const w of vis) {
+    const x = w._x, y = w._y, ww = w.w, hh = w.h;
+    const corners = [
+      { id: 'nw', cx: x, cy: y, cursor: 'nwse-resize' },
+      { id: 'ne', cx: x + ww, cy: y, cursor: 'nesw-resize' },
+      { id: 'sw', cx: x, cy: y + hh, cursor: 'nesw-resize' },
+      { id: 'se', cx: x + ww, cy: y + hh, cursor: 'nwse-resize' },
+    ];
+    for (const c of corners) {
+      if (px >= c.cx - CORNER_HIT && px <= c.cx + CORNER_HIT && py >= c.cy - CORNER_HIT && py <= c.cy + CORNER_HIT)
+        return { w, corner: c.id, cursor: c.cursor };
+    }
+  }
+  return null;
+}
+
+function applyResize(px, py) {
+  traceCall('applyResize');
+  const w = resizeWin, s = resizeStart;
+  const dx = px - s.px, dy = py - s.py;
+  let x = s.x, y = s.y;
+  let wPx = s.wPx, hPx = s.hPx;
+
+  if (resizeCorner === 'se') {
+    wPx = s.wPx + dx;
+    hPx = s.hPx + dy;
+  } else if (resizeCorner === 'sw') {
+    x = s.x + dx;
+    wPx = s.wPx - dx;
+    hPx = s.hPx + dy;
+  } else if (resizeCorner === 'ne') {
+    y = s.y + dy;
+    wPx = s.wPx + dx;
+    hPx = s.hPx - dy;
+  } else if (resizeCorner === 'nw') {
+    x = s.x + dx;
+    y = s.y + dy;
+    wPx = s.wPx - dx;
+    hPx = s.hPx - dy;
+  }
+
+  if (wPx < MIN_WIN_W) { x -= MIN_WIN_W - wPx; wPx = MIN_WIN_W; }
+  if (hPx < MIN_WIN_H) { y -= MIN_WIN_H - hPx; hPx = MIN_WIN_H; }
+  x = Math.max(0, Math.min(state.vw - wPx, x));
+  y = Math.max(0, Math.min(state.vh - hPx, y));
+  if (x + wPx > state.vw) wPx = state.vw - x;
+  if (y + hPx > state.vh) hPx = state.vh - y;
+
+  w.userFw = wPx / state.vw;
+  w.userFh = hPx / state.vh;
+  w.userSized = true;
+  if (resizeCorner !== 'se') {
+    w.moved = true;
+    w.userX = x;
+    w.userY = y;
+  }
+  w.spreadX = x;
+  w.spreadY = y;
+}
+
+function maxZ() { let m = 0; for (const w of windows) if (w.z > m) m = w.z; return m; }
+const BANNER_H = 18;
+function inBanner(w, px, py) {
+  return px >= w._x && px <= w._x + w.w && py >= w._y && py <= w._y + BANNER_H;
+}
+function topBannerAt(px, py) {
+  const hits = windows.filter(w => w.alpha > 0.05 && !w.closed && w._x != null && inBanner(w, px, py));
+  hits.sort((a, b) => b.z - a.z);
+  return hits[0] || null;
+}
+function closeBtnRect(w) { return { x: w._x + w.w - 22, y: w._y + 2, w: 16, h: 14 }; }
+function inCloseBtn(w, px, py) { const r = closeBtnRect(w); return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h; }
+function topWindowAt(px, py, skip) {
+  const vis = windows.filter(w => w.alpha > 0.05 && !w.closed && w._x != null && w !== skip);
+  vis.sort((a, b) => b.z - a.z);
+  for (const w of vis) if (px >= w._x && px <= w._x + w.w && py >= w._y && py <= w._y + w.h) return w;
+  return null;
+}
+window.addEventListener('pointerdown', (e) => {
+  markActive();
+  const px = e.clientX, py = e.clientY;
+  const bannerWin = topBannerAt(px, py);
+  if (bannerWin && inCloseBtn(bannerWin, px, py)) {
+    bannerWin.closed = true;
+    logEvent('window closed: ' + bannerWin.title);
+    return;
+  }
+  const corner = cornerHitAt(px, py);
+  if (corner) {
+    applyWinSize(corner.w);
+    resizeWin = corner.w;
+    resizeCorner = corner.corner;
+    resizeStart = {
+      px, py,
+      x: corner.w._x, y: corner.w._y,
+      wPx: corner.w.w, hPx: corner.w.h,
+    };
+    corner.w.z = maxZ() + 1;
+    if (corner.corner !== 'se') {
+      corner.w.moved = true;
+      corner.w.userX = corner.w._x;
+      corner.w.userY = corner.w._y;
+    }
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    return;
+  }
+  if (bannerWin) {
+    dragWin = bannerWin; dragOff.x = px - bannerWin._x; dragOff.y = py - bannerWin._y;
+    bannerWin.z = maxZ() + 1; bannerWin.moved = true;
+    bannerWin.userX = bannerWin._x; bannerWin.userY = bannerWin._y;
+    bannerWin.spreadX = bannerWin._x; bannerWin.spreadY = bannerWin._y;
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    return;
+  }
+  state.clicks.push({ x: px, y: py, t: performance.now(), button: e.button });
+  if (state.clicks.length > 40) state.clicks.shift();
+  stampCrater(px, py);
+  logEvent('click @ ' + px + ',' + py + ' btn=' + e.button);
+});
+window.addEventListener('pointermove', (e) => {
+  if (resizeWin) {
+    applyResize(e.clientX, e.clientY);
+    markActive();
+    return;
+  }
+  if (dragWin) {
+    dragWin.userX = e.clientX - dragOff.x;
+    dragWin.userY = e.clientY - dragOff.y;
+    dragWin.moved = true;
+    dragWin.spreadX = dragWin.userX;
+    dragWin.spreadY = dragWin.userY;
+    markActive();
+    return;
+  }
+  hoverResize = cornerHitAt(e.clientX, e.clientY);
+  const w = topBannerAt(e.clientX, e.clientY);
+  canvas.style.cursor = hoverResize
+    ? hoverResize.cursor
+    : w
+      ? (inCloseBtn(w, e.clientX, e.clientY) ? 'pointer' : 'grab')
+      : 'crosshair';
+});
+window.addEventListener('pointerup', () => {
+  dragWin = null;
+  resizeWin = null;
+  resizeCorner = null;
+  resizeStart = null;
+});
+window.addEventListener('pointercancel', () => {
+  dragWin = null;
+  resizeWin = null;
+  resizeCorner = null;
+  resizeStart = null;
+});
+window.addEventListener('keydown', () => {
+  state.keys.lastTime = performance.now();
+  state.keys.count++;
+  markActive();
+  logEvent('keydown');
+}, { capture: true });
+window.addEventListener('wheel', (e) => {
+  state.wheel.energy = Math.min(1, state.wheel.energy + Math.min(0.6, Math.abs(e.deltaY) / 400));
+  state.wheel.attempts++;
+  markActive();
+  logEvent('wheel Δ' + Math.round(e.deltaY));
+}, { passive: true });
+document.addEventListener('visibilitychange', () => {
+  state.vis.state = document.visibilityState;
+  if (document.visibilityState === 'hidden') state.vis.blurCount++;
+  logEvent('visibility → ' + document.visibilityState);
+});
+window.addEventListener('blur', () => { state.vis.focus = false; logEvent('blur'); });
+window.addEventListener('focus', () => { state.vis.focus = true; logEvent('focus'); });
+window.addEventListener('online', () => logEvent('online'));
+window.addEventListener('offline', () => logEvent('offline'));
+window.addEventListener('error', (e) => logEvent('error: ' + (e.message || 'unknown').slice(0, 36)));
+
+/* --- HTML source (always available, fetch upgrades when served over http) -- */
+function applyHtmlSource(src, quiet) {
+  state.htmlSource = src;
+  state.htmlLines = src.split('\n');
+  buildSourceLineMap();
+  if (!quiet) logEvent('source loaded (' + src.length + ' bytes)');
+}
+
+function loadHtmlSource() {
+  applyHtmlSource('<!DOCTYPE html>\n' + document.documentElement.outerHTML, true);
+  fetch(location.href, { cache: 'no-store' })
+    .then(r => r.ok ? r.text() : Promise.reject())
+    .then(src => applyHtmlSource(src, false))
+    .catch(() => logEvent('source: live DOM snapshot'));
+}
+
+/* --- source trace: highlight lines when their function runs --------------- */
+const sourceTrace = { lineMap: {}, pulses: {} };
+const TRACE_PULSE_MS = 900;
+
+function buildSourceLineMap() {
+  const map = {};
+  state.htmlLines.forEach((line, i) => {
+    const m = line.match(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/);
+    if (m) map[m[1]] = i;
+  });
+  sourceTrace.lineMap = map;
+  sourceTrace.pulses = {};
+}
+
+function traceCall(name) {
+  const li = sourceTrace.lineMap[name];
+  if (li != null) sourceTrace.pulses[li] = performance.now();
+}
+
+function sourceLineHeat(lineIdx) {
+  const t = sourceTrace.pulses[lineIdx];
+  if (!t) return 0;
+  const age = performance.now() - t;
+  if (age > TRACE_PULSE_MS) return 0;
+  return Math.pow(1 - age / TRACE_PULSE_MS, 1.5);
+}
+
+/* per-line syntax tint for drawing on a white background */
+function drawSourceLine(line, x, y, colW, ea, heat) {
+  if (heat > 0.02) {
+    ctx.fillStyle = 'rgba(' + COL.green + ',' + (heat * 0.34 * ea) + ')';
+    ctx.fillRect(x - 2, y - 1, colW + 4, SRC_LH - 1);
+    ctx.fillStyle = 'rgba(' + COL.amber + ',' + (heat * 0.12 * ea) + ')';
+    ctx.fillRect(x - 2, y - 1, 3, SRC_LH - 1);
+  }
+  const boost = 1 + (heat || 0) * 2.2;
+  const re = /(<\/?[\w-]+)|([\w-]+=)|(".*?"|'.*?')|(<!--.*?-->)|(<[^>]+>)/g;
+  let last = 0, m;
+  let cx = x;
+  const drawSeg = (seg, kind) => {
+    if (!seg) return;
+    const base = ({ tag: 0.42, attr: 0.36, str: 0.38, comment: 0.28, punct: 0.32, text: 0.22 })[kind];
+    const a = Math.min(1, base * boost * ea);
+    const col = heat > 0.35 && kind === 'text' && /\bfunction\b/.test(seg) ? COL.green : tokenColor(kind);
+    text(seg, cx, y, col + '', 11, heat > 0.4 && kind === 'text' ? 4 * ea * heat : 0, a);
+    cx += ctx.measureText(seg).width;
+  };
+  while ((m = re.exec(line))) {
+    if (m.index > last) drawSeg(line.slice(last, m.index), 'text');
+    if (m[1]) drawSeg(m[1], 'tag');
+    else if (m[2]) drawSeg(m[2], 'attr');
+    else if (m[3]) drawSeg(m[3], 'str');
+    else if (m[4]) drawSeg(m[4], 'comment');
+    else drawSeg(m[5], 'punct');
+    last = m.index + m[0].length;
+  }
+  if (last < line.length) drawSeg(line.slice(last), 'text');
+}
+
+/* --- draw helpers ---------------------------------------------------------- */
+function text(s, x, y, color, size, glow, alpha) {
+  ctx.font = (size || 12) + 'px ' + FONT;
+  ctx.textBaseline = 'top';
+  const a = alpha == null ? 1 : alpha;
+  if (glow) { ctx.shadowColor = 'rgba(' + color + ',' + (0.9 * a) + ')'; ctx.shadowBlur = glow; }
+  else ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(' + color + ',' + a + ')';
+  ctx.fillText(s, x, y);
+  ctx.shadowBlur = 0;
+}
+function line(x1, y1, x2, y2, color, a, w) {
+  ctx.strokeStyle = 'rgba(' + color + ',' + a + ')';
+  ctx.lineWidth = w || 1;
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+}
+function tokenColor(kind) {
+  return COL[kind] || COL.bone;
+}
+
+function panel(w, alpha) {
+  const x = w._x, y = w._y, ww = w.w, hh = w.h;
+  ctx.globalCompositeOperation = 'source-over';
+  const g = ctx.createLinearGradient(x, y, x, y + hh);
+  g.addColorStop(0, 'rgba(' + COL.film + ',' + (0.78 * alpha) + ')');
+  g.addColorStop(1, 'rgba(2,6,9,' + (0.86 * alpha) + ')');
+  ctx.fillStyle = g;
+  ctx.fillRect(x, y, ww, hh);
+  ctx.globalCompositeOperation = 'lighter';
+  const ea = alpha * state.scanIntensity;
+  ctx.strokeStyle = 'rgba(' + COL.blue + ',' + (0.32 * ea) + ')';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, ww - 1, hh - 1);
+  const c = 12;
+  const hovered = hoverResize && hoverResize.w === w ? hoverResize.corner : null;
+  const cornerDefs = [
+    ['nw', x, y, 1, 1], ['ne', x + ww, y, -1, 1],
+    ['sw', x, y + hh, 1, -1], ['se', x + ww, y + hh, -1, -1],
+  ];
+  cornerDefs.forEach(([id, cx, cy, sx, sy]) => {
+    ctx.strokeStyle = 'rgba(' + COL.bone + ',' + ((id === hovered ? 0.95 : 0.5) * ea) + ')';
+    ctx.lineWidth = id === hovered ? 1.5 : 1;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + sy * c); ctx.lineTo(cx, cy); ctx.lineTo(cx + sx * c, cy);
+    ctx.stroke();
+  });
+  ctx.fillStyle = 'rgba(' + COL.green + ',' + (0.10 * ea) + ')';
+  ctx.fillRect(x, y, ww, 18);
+  text(w.title, x + 8, y + 3, COL.green + '', 11, 6 * ea);
+  text(String(w.code).padStart(2, '0'), x + ww - 44, y + 3, COL.dim + '', 11, 0);
+  const cb = { x: x + ww - 22, y: y + 2, s: 14 };
+  ctx.strokeStyle = 'rgba(' + COL.red + ',' + (0.55 * ea) + ')';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(cb.x, cb.y, cb.s, cb.s);
+  ctx.beginPath();
+  ctx.moveTo(cb.x + 3, cb.y + 3); ctx.lineTo(cb.x + cb.s - 3, cb.y + cb.s - 3);
+  ctx.moveTo(cb.x + cb.s - 3, cb.y + 3); ctx.lineTo(cb.x + 3, cb.y + cb.s - 3);
+  ctx.stroke();
+  return { x, y, w: ww, h: hh, ea, inner: y + 26 };
+}
+
+function withClip(p, fn) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(p.x + 1, p.y + 19, p.w - 2, p.h - 20);
+  ctx.clip();
+  fn();
+  ctx.restore();
+}
+
+/* --- background layers (no windows) ---------------------------------------- */
+const SRC_LH = 13;
+const SRC_PAD = 16;
+const SRC_DUAL_MIN = 900;
+const HEADLINE = 'WHAT EVERY WEBSITE KNOWS ABOUT YOU';
+const HEADLINE_FONT = '"Press Start 2P", monospace';
+
+function headlineSize() {
+  return Math.min(72, Math.max(28, Math.floor(state.vw / 14)));
+}
+
+function wrapHeadlineLines(maxW, size) {
+  ctx.font = size + 'px ' + HEADLINE_FONT;
+  const words = HEADLINE.split(' ');
+  const lines = [];
+  let line = '';
+  for (const word of words) {
+    const test = line ? line + ' ' + word : word;
+    if (ctx.measureText(test).width > maxW && line) {
+      lines.push(line);
+      line = word;
+    } else line = test;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+function drawHeadline(elapsed) {
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.imageSmoothingEnabled = false;
+  const size = headlineSize();
+  const pad = Math.max(24, state.vw * 0.04);
+  const maxW = state.vw - pad * 2;
+  const lines = wrapHeadlineLines(maxW, size);
+  const lh = Math.ceil(size * 1.65);
+  const blockH = lines.length * lh;
+  let y = Math.round((state.vh - blockH) / 2);
+  const cx = Math.round(state.vw / 2);
+  const HEADLINE_FADE_MS = 3000;
+  const HEADLINE_REST = 0.22;
+  const fadeT = Math.min(1, elapsed / HEADLINE_FADE_MS);
+  const alpha = HEADLINE_REST + (1 - HEADLINE_REST) * (1 - fadeT);
+
+  ctx.font = size + 'px ' + HEADLINE_FONT;
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(0, 0, 0, ' + alpha + ')';
+  for (const ln of lines) {
+    ctx.fillText(ln, cx, y);
+    y += lh;
+  }
+  ctx.textAlign = 'left';
+  ctx.imageSmoothingEnabled = true;
+  ctx.restore();
+}
+
+function sourceLayout() {
+  const dual = state.vw >= SRC_DUAL_MIN;
+  const gap = dual ? 56 : 0;
+  const colW = dual ? (state.vw - SRC_PAD * 2 - gap) / 2 : state.vw - SRC_PAD * 2;
+  const mid = Math.ceil(state.htmlLines.length / 2);
+  return {
+    dual,
+    lh: SRC_LH,
+    pad: SRC_PAD,
+    gap,
+    colW,
+    leftX: SRC_PAD,
+    rightX: SRC_PAD + colW + gap,
+    mid,
+    scrollLines: dual ? mid : state.htmlLines.length
+  };
+}
+
+function drawSourceColumn(colLines, x, colW, ea, layout, lineOffset) {
+  const { lh, pad } = layout;
+  const start = Math.max(0, Math.floor(state.htmlScroll / lh));
+  const visible = Math.ceil(state.vh / lh) + 2;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, 0, colW, state.vh);
+  ctx.clip();
+  for (let i = 0; i < visible; i++) {
+    const li = start + i;
+    if (li >= colLines.length) break;
+    const y = pad + i * lh - (state.htmlScroll % lh);
+    if (y < -lh || y > state.vh) continue;
+    const heat = sourceLineHeat((lineOffset || 0) + li);
+    drawSourceLine(colLines[li], x, y, colW, ea, heat);
+  }
+  ctx.restore();
+}
+
+function drawHtmlSource(ea) {
+  traceCall('drawHtmlSource');
+  if (!state.htmlLines.length) return;
+  const layout = sourceLayout();
+  const lines = state.htmlLines;
+  ctx.font = '11px ' + FONT;
+  ctx.textBaseline = 'top';
+  ctx.globalCompositeOperation = 'source-over';
+
+  if (layout.dual) {
+    drawSourceColumn(lines.slice(0, layout.mid), layout.leftX, layout.colW, ea, layout, 0);
+    drawSourceColumn(lines.slice(layout.mid), layout.rightX, layout.colW, ea, layout, layout.mid);
+    // faint spine between the two scroll columns
+    const spine = layout.leftX + layout.colW + layout.gap / 2;
+    line(spine, layout.pad, spine, state.vh - layout.pad, COL.dim, 0.12 * ea, 1);
+  } else {
+    drawSourceColumn(lines, layout.leftX, layout.colW, ea, layout, 0);
+  }
+}
+
+function drawTimeLog(ea) {
+  const el = (performance.now() - T0) / 1000;
+  const fmt = (s) => String(Math.floor(s / 60)).padStart(2, '0') + ':' + (s % 60).toFixed(1).padStart(4, '0');
+  const lines = [
+    '[xray] elapsed ' + fmt(el),
+    '[xray] first move ' + (state.firstMove ? fmt(state.firstMove / 1000) : '—'),
+    '[xray] idle ' + (state.idle / 1000).toFixed(1) + 's',
+    '[xray] visibility ' + state.vis.state,
+    '[xray] focus ' + state.vis.focus,
+    '[xray] blur count ' + state.vis.blurCount
+  ];
+  ctx.textAlign = 'right';
+  lines.forEach((ln, i) => {
+    text(ln, state.vw - 12, 12 + i * 15, COL.dim + '', 11, 0, 0.35 * ea);
+  });
+  ctx.textAlign = 'left';
+}
+
+function drawEventLog(ea) {
+  const now = performance.now();
+  const lh = 14;
+  const maxLines = Math.floor((state.vh * 0.35) / lh);
+  const visible = state.eventLog.slice(-maxLines);
+  visible.forEach((ev, i) => {
+    ev.flash *= 0.96;
+    const age = (now - ev.t) / 1000;
+    const fresh = ev.flash > 0.15;
+    const a = fresh ? Math.min(1, 0.35 + ev.flash * 0.65) : Math.max(0.08, 0.22 - age * 0.02);
+    const col = fresh ? COL.green : COL.dim;
+    const glow = fresh ? ev.flash * 10 : 0;
+    const y = state.vh - 12 - (visible.length - 1 - i) * lh;
+    text('* xray: ' + ev.msg, 12, y, col + '', 11, glow, a * ea);
+  });
+}
+
+function drawPixelTissuePanel(p) {
+  const cell = Math.min((p.w - 24) / 8, (p.h - 52) / 8, 16);
+  const gridW = cell * 8;
+  const gx = p.x + (p.w - gridW) / 2;
+  const gy = p.inner + 6;
+  const sx = state.mouse.x < 0 ? state.vw / 2 : state.mouse.x;
+  const sy = state.mouse.y < 0 ? state.vh / 2 : state.mouse.y;
+  let data;
+  try { data = ctx.getImageData(Math.floor(sx * state.dpr), Math.floor(sy * state.dpr), 8, 8).data; }
+  catch (e) { data = null; }
+
+  ctx.globalCompositeOperation = 'lighter';
+  for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) {
+    const k = (j * 8 + i) * 4;
+    const r = data ? data[k] : 255, gg = data ? data[k + 1] : 255, b = data ? data[k + 2] : 255;
+    ctx.fillStyle = 'rgba(' + r + ',' + gg + ',' + b + ',' + (0.65 * p.ea) + ')';
+    ctx.fillRect(gx + i * cell, gy + j * cell, cell - 1, cell - 1);
+    ctx.strokeStyle = 'rgba(' + COL.blue + ',' + (0.3 * p.ea) + ')';
+    ctx.strokeRect(gx + i * cell, gy + j * cell, cell - 1, cell - 1);
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  const r0 = data ? data[0] : 255, g0 = data ? data[1] : 255, b0 = data ? data[2] : 255;
+  text('@ ' + Math.round(sx) + ',' + Math.round(sy), p.x + 10, gy + gridW + 4, COL.dim + '', 9, 0);
+  text('rgba(' + r0 + ',' + g0 + ',' + b0 + ',1)', p.x + 10, gy + gridW + 16, COL.bone + '', 10, 4 * p.ea);
+}
+
+function sphereXYZ(lat, lon, rot) {
+  const la = lat * Math.PI / 180;
+  const lo = (lon * Math.PI / 180) + rot;
+  const x = Math.cos(la) * Math.sin(lo);
+  const y = Math.sin(la);
+  const z = Math.cos(la) * Math.cos(lo);
+  return { x, y, z };
+}
+
+/* simplified country / land outlines [lat, lon] — low-res coastlines for the globe */
+const WORLD_LAND = [
+  [[72,-172],[70,-141],[60,-141],[49,-125],[32,-117],[26,-112],[19,-105],[15,-92],[8,-77],[10,-62],[18,-88],[25,-82],[30,-88],[29,-95],[26,-97],[18,-97],[25,-81],[35,-76],[41,-70],[44,-66],[47,-53],[52,-56],[60,-64],[64,-52],[70,-22],[76,-18],[72,-172]],
+  [[60,-46],[55,-64],[49,-125],[48,-89],[46,-67],[45,-64],[47,-53],[60,-46]],
+  [[15,-92],[10,-85],[7,-77],[5,-52],[2,-50],[-1,-48],[-5,-35],[-8,-35],[-15,-39],[-23,-43],[-34,-53],[-52,-69],[-55,-67],[-50,-74],[-40,-73],[-18,-70],[-5,-80],[5,-77],[10,-75],[15,-92]],
+  [[36,-6],[43,-9],[36,-6],[38,-9],[43,3],[51,4],[54,8],[57,10],[55,12],[54,8],[51,2],[48,2],[43,-1],[36,-6]],
+  [[71,25],[70,30],[69,18],[66,12],[60,5],[55,12],[54,8],[57,24],[70,28],[71,25]],
+  [[36,10],[37,10],[37,12],[36,10]],
+  [[51,-10],[-5,10],[36,22],[37,10],[51,-10]],
+  [[37,9],[39,16],[35,24],[31,32],[22,31],[12,44],[11,51],[25,57],[26,38],[37,9]],
+  [[43,7],[45,7],[44,12],[43,7]],
+  [[55,8],[60,5],[55,10],[55,8]],
+  [[36,22],[32,34],[31,32],[35,24],[36,22]],
+  [[51,2],[54,8],[51,2]],
+  [[60,5],[55,10],[60,22],[66,24],[70,28],[71,25],[60,5]],
+  [[36,36],[31,32],[35,24],[36,36]],
+  [[15,44],[12,44],[22,31],[25,38],[15,44]],
+  [[-35,18],[-34,18],[-30,17],[-25,32],[-12,40],[-5,12],[-15,-12],[-35,18]],
+  [[-12,40],[0,10],[5,1],[12,44],[11,51],[2,45],[-5,20],[-12,40]],
+  [[15,44],[25,57],[12,44],[15,44]],
+  [[41,26],[40,28],[41,26]],
+  [[40,26],[42,27],[41,29],[40,26]],
+  [[35,26],[36,36],[32,34],[35,26]],
+  [[55,37],[60,30],[55,37]],
+  [[42,50],[40,44],[30,48],[25,57],[42,50]],
+  [[22,88],[2,104],[1,103],[8,77],[15,73],[23,68],[28,69],[35,75],[36,90],[22,88]],
+  [[45,90],[35,75],[28,69],[23,68],[8,77],[1,103],[22,88],[45,90]],
+  [[35,75],[36,90],[45,90],[35,75]],
+  [[22,88],[36,90],[45,90],[55,100],[53,120],[40,120],[25,110],[22,88]],
+  [[53,120],[55,135],[35,129],[25,110],[40,120],[53,120]],
+  [[31,34],[35,75],[25,57],[31,34]],
+  [[1,103],[22,88],[25,110],[35,129],[55,135],[53,120],[55,100],[45,90],[36,90],[22,88],[1,103]],
+  [[30,48],[35,75],[31,34],[30,48]],
+  [[36,127],[35,129],[55,135],[55,100],[45,90],[36,90],[36,127]],
+  [[31,131],[35,129],[36,127],[31,131]],
+  [[35,129],[36,127],[31,131],[35,129]],
+  [[31,131],[43,145],[35,142],[31,131]],
+  [[-40,144],[-38,145],[-35,138],[-31,115],[-22,114],[-14,130],[-12,136],[-18,147],[-40,144]],
+  [[-47,166],[-46,168],[-47,166]],
+  [[-47,166],[-34,173],[-47,166]],
+  [[-6,106],[1,103],[8,77],[15,73],[23,68],[5,95],[-6,106]],
+  [[14,121],[5,95],[23,68],[14,121]],
+  [[5,95],[14,121],[23,68],[5,95]],
+  [[60,5],[55,12],[51,2],[48,2],[43,-1],[36,-6],[38,-9],[43,-9],[36,-6],[51,-10],[60,5]]
+];
+
+function drawLandOutlines(cx, cy, r, rot, ea) {
+  WORLD_LAND.forEach((ring) => {
+    ctx.beginPath();
+    let on = false;
+    ring.forEach(([la, lo]) => {
+      const p = sphereXYZ(la, lo, rot);
+      if (p.z < -0.06) { on = false; return; }
+      const sx = cx + p.x * r, sy = cy - p.y * r;
+      if (!on) { ctx.moveTo(sx, sy); on = true; } else ctx.lineTo(sx, sy);
+    });
+    ctx.strokeStyle = 'rgba(' + COL.green + ',' + (0.32 * ea) + ')';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  });
+}
+
+function drawGlobe(cx, cy, r, lat, lon, ea, rot) {
+  const drawArc = (pts, alpha, dashed) => {
+    ctx.beginPath();
+    let on = false;
+    pts.forEach((pt) => {
+      if (!pt.vis) { on = false; return; }
+      const sx = cx + pt.x * r, sy = cy - pt.y * r;
+      if (!on) { ctx.moveTo(sx, sy); on = true; } else ctx.lineTo(sx, sy);
+    });
+    ctx.setLineDash(dashed ? [2, 4] : []);
+    ctx.strokeStyle = 'rgba(' + COL.blue + ',' + (alpha * ea) + ')';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+
+  const g = ctx.createRadialGradient(cx - r * 0.25, cy - r * 0.25, r * 0.1, cx, cy, r);
+  g.addColorStop(0, 'rgba(' + COL.film + ',' + (0.14 * ea) + ')');
+  g.addColorStop(1, 'rgba(' + COL.film + ',' + (0.02 * ea) + ')');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.fill();
+
+  ctx.strokeStyle = 'rgba(' + COL.bone + ',' + (0.45 * ea) + ')';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.stroke();
+
+  [-60, -30, 0, 30, 60].forEach((la) => {
+    const pts = [];
+    for (let lo = 0; lo <= 360; lo += 4) {
+      const p = sphereXYZ(la, lo, rot);
+      pts.push({ x: p.x, y: p.y, vis: p.z > -0.05 });
+    }
+    drawArc(pts, la === 0 ? 0.35 : 0.18, la !== 0);
+  });
+  for (let lo = 0; lo < 360; lo += 30) {
+    const pts = [];
+    for (let la = -90; la <= 90; la += 4) {
+      const p = sphereXYZ(la, lo, rot);
+      pts.push({ x: p.x, y: p.y, vis: p.z > -0.05 });
+    }
+    drawArc(pts, 0.22, false);
+  }
+
+  drawLandOutlines(cx, cy, r, rot, ea);
+
+  if (lat != null && lon != null) {
+    const p = sphereXYZ(lat, lon, rot);
+    const sx = cx + p.x * r, sy = cy - p.y * r;
+    const pulse = (Math.sin(performance.now() / 400) + 1) / 2;
+    if (p.z > 0) {
+      ctx.strokeStyle = 'rgba(' + COL.green + ',' + ((0.35 + pulse * 0.35) * ea) + ')';
+      ctx.beginPath(); ctx.arc(sx, sy, 6 + pulse * 4, 0, 7); ctx.stroke();
+      ctx.fillStyle = 'rgba(' + COL.green + ',' + (0.85 * ea) + ')';
+      ctx.beginPath(); ctx.arc(sx, sy, 4, 0, 7); ctx.fill();
+      line(sx - 10, sy, sx + 10, sy, COL.bone, 0.55 * ea, 1);
+      line(sx, sy - 10, sx, sy + 10, COL.bone, 0.55 * ea, 1);
+    } else {
+      ctx.strokeStyle = 'rgba(' + COL.amber + ',' + (0.25 * ea) + ')';
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath(); ctx.arc(sx, sy, 3, 0, 7); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+}
+
+function drawGeoPanel(p) {
+  const g = state.geo;
+  const local = new Date().toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const rot = performance.now() * 0.00012;
+  const statsH = 58;
+  const globeCx = p.x + p.w / 2;
+  const globeCy = p.inner + (p.h - statsH) / 2 + 4;
+  const globeR = Math.min(p.w / 2 - 10, (p.h - statsH - 30) / 2);
+
+  drawGlobe(globeCx, globeCy, globeR, g.lat, g.lon, p.ea, rot);
+
+  const statsY = p.y + p.h - statsH;
+  const col1 = p.x + 10, col2 = p.x + p.w / 2 + 4;
+  const rowsL = [
+    ['time', local],
+    ['tz', g.timezone || '—'],
+    ['utc', (g.tzOffset >= 0 ? '+' : '') + g.tzOffset + 'h'],
+    ['ip', g.loading ? '…' : (g.ip || g.error || 'sealed')]
+  ];
+  const rowsR = [
+    ['city', g.city || '—'],
+    ['region', g.region || '—'],
+    ['country', g.country ? (g.countryCode || g.country) : '—'],
+    ['coords', g.lat != null ? g.lat.toFixed(1) + ',' + g.lon.toFixed(1) : '—']
+  ];
+  rowsL.forEach((r, i) => {
+    const y = statsY + 4 + i * 13;
+    text(r[0], col1, y, COL.dim + '', 9, 0);
+    text(String(r[1]), col1 + 32, y, (r[1] === 'sealed' || r[1] === '—' ? COL.dim : COL.bone) + '', 9, 0);
+  });
+  rowsR.forEach((r, i) => {
+    const y = statsY + 4 + i * 13;
+    text(r[0], col2, y, COL.dim + '', 9, 0);
+    text(String(r[1]), col2 + 42, y, (r[1] === 'sealed' || r[1] === '—' ? COL.dim : COL.bone) + '', 9, 0);
+  });
+}
+
+function drawPointerGhost(ea) {
+  traceCall('drawPointerGhost');
+  const m = state.mouse, now = performance.now();
+  if (m.trail.length < 2) return;
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  let started = false;
+  for (const pt of m.trail) {
+    const age = (now - pt.t) / 1800;
+    if (age > 1) continue;
+    if (!started) { ctx.moveTo(pt.x, pt.y); started = true; } else ctx.lineTo(pt.x, pt.y);
+  }
+  ctx.strokeStyle = 'rgba(' + COL.green + ',' + (0.45 * ea) + ')';
+  ctx.stroke();
+  if (m.inside && m.x >= 0) {
+    line(m.x - 18, m.y, m.x + 18, m.y, COL.bone, 0.65 * ea, 1);
+    line(m.x, m.y - 18, m.x, m.y + 18, COL.bone, 0.65 * ea, 1);
+    ctx.strokeStyle = 'rgba(' + COL.blue + ',' + (0.55 * ea) + ')';
+    ctx.beginPath(); ctx.arc(m.x, m.y, 11, 0, 7); ctx.stroke();
+    ctx.fillStyle = 'rgba(' + COL.green + ',' + (0.35 * ea) + ')';
+    ctx.beginPath(); ctx.arc(m.x, m.y, 4, 0, 7); ctx.fill();
+    if (m.trail.length > 4) {
+      const a = m.trail[m.trail.length - 1];
+      const b = m.trail[Math.max(0, m.trail.length - 6)];
+      ctx.strokeStyle = 'rgba(' + COL.amber + ',' + (0.28 * ea) + ')';
+      ctx.setLineDash([4, 5]);
+      ctx.beginPath(); ctx.moveTo(m.x, m.y); ctx.lineTo(m.x + (a.x - b.x) * 2.5, m.y + (a.y - b.y) * 2.5); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function geometryMapLayout(p) {
+  const pad = 14;
+  const statsH = 36;
+  const mapX = p.x + pad, mapY = p.inner + pad;
+  const mapW = p.w - pad * 2;
+  const mapH = p.h - pad * 2 - statsH;
+  const sx = mapW / state.vw, sy = mapH / state.vh;
+  const toMap = (vx, vy) => ({ x: mapX + vx * sx, y: mapY + vy * sy });
+  const toMapRect = (wx, wy, ww, hh) => {
+    const a = toMap(wx, wy), b = toMap(wx + ww, wy + hh);
+    return { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
+  };
+  return { pad, statsH, mapX, mapY, mapW, mapH, sx, sy, toMap, toMapRect, statsY: mapY + mapH + 8 };
+}
+
+function drawGeometryWindowLinks(p, under) {
+  if (!under || under._x == null) return;
+
+  const { toMapRect } = geometryMapLayout(p);
+  const wr = toMapRect(under._x, under._y, under.w, under.h);
+  const ax = under._x, ay = under._y, aw = under.w, ah = under.h;
+  const verts = [
+    [wr.x, wr.y, ax, ay],
+    [wr.x + wr.w, wr.y, ax + aw, ay],
+    [wr.x, wr.y + wr.h, ax, ay + ah],
+    [wr.x + wr.w, wr.y + wr.h, ax + aw, ay + ah],
+  ];
+
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.setLineDash([5, 4]);
+  verts.forEach(([x1, y1, x2, y2]) => line(x1, y1, x2, y2, COL.amber, 0.42 * p.ea, 1));
+  ctx.setLineDash([]);
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function drawGeometryCornerMark(x, y, ea, a) {
+  const s = 4;
+  ctx.fillStyle = 'rgba(' + COL.amber + ',' + a + ')';
+  ctx.fillRect(Math.round(x) - s / 2, Math.round(y) - s / 2, s, s);
+}
+
+function drawGeometryTargetCorners(w, ea) {
+  if (!w || w._x == null) return;
+  const ax = w._x, ay = w._y, aw = w.w, ah = w.h;
+  const a = 0.7 * ea;
+  drawGeometryCornerMark(ax, ay, ea, a);
+  drawGeometryCornerMark(ax + aw, ay, ea, a);
+  drawGeometryCornerMark(ax, ay + ah, ea, a);
+  drawGeometryCornerMark(ax + aw, ay + ah, ea, a);
+}
+
+function drawViewportMiniMap(p) {
+  const layout = geometryMapLayout(p);
+  const { pad, mapX, mapY, mapW, mapH, toMap, toMapRect, statsY } = layout;
+  const path = state.mouse.path;
+  const m = state.mouse;
+  const geoWin = windows.find(w => w.code === 2);
+
+  // mini viewport frame
+  ctx.strokeStyle = 'rgba(' + COL.blue + ',' + (0.45 * p.ea) + ')';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(mapX + 0.5, mapY + 0.5, mapW - 1, mapH - 1);
+  ctx.fillStyle = 'rgba(' + COL.film + ',' + (0.06 * p.ea) + ')';
+  ctx.fillRect(mapX, mapY, mapW, mapH);
+
+  const c = 8;
+  ctx.strokeStyle = 'rgba(' + COL.bone + ',' + (0.35 * p.ea) + ')';
+  [[mapX, mapY, 1, 1], [mapX + mapW, mapY, -1, 1], [mapX, mapY + mapH, 1, -1], [mapX + mapW, mapY + mapH, -1, -1]]
+    .forEach(([cx, cy, dx, dy]) => {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + dy * c); ctx.lineTo(cx, cy); ctx.lineTo(cx + dx * c, cy);
+      ctx.stroke();
+    });
+
+  // all window outlines on the minimap
+  const under = m.inside ? topWindowAt(m.x, m.y, geoWin) : null;
+  windows.forEach((w) => {
+    if (w.closed || w.alpha < 0.05 || w._x == null) return;
+    const r = toMapRect(w._x, w._y, w.w, w.h);
+    const hi = w === under;
+    ctx.strokeStyle = 'rgba(' + (hi ? COL.green : COL.blue) + ',' + ((hi ? 0.7 : 0.22) * p.ea) + ')';
+    ctx.lineWidth = hi ? 1.5 : 1;
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+  });
+
+  if (under) {
+    const wr = toMapRect(under._x, under._y, under.w, under.h);
+    const ca = 0.55 * p.ea;
+    drawGeometryCornerMark(wr.x, wr.y, p.ea, ca);
+    drawGeometryCornerMark(wr.x + wr.w, wr.y, p.ea, ca);
+    drawGeometryCornerMark(wr.x, wr.y + wr.h, p.ea, ca);
+    drawGeometryCornerMark(wr.x + wr.w, wr.y + wr.h, p.ea, ca);
+  }
+
+  // full session path
+  if (path.length > 1) {
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    path.forEach((pt, i) => {
+      const mp = toMap(pt.x, pt.y);
+      i ? ctx.lineTo(mp.x, mp.y) : ctx.moveTo(mp.x, mp.y);
+    });
+    ctx.strokeStyle = 'rgba(' + COL.green + ',' + (0.55 * p.ea) + ')';
+    ctx.stroke();
+  }
+
+  state.clicks.forEach((cl) => {
+    const mp = toMap(cl.x, cl.y);
+    const s = 5;
+    ctx.fillStyle = 'rgba(' + COL.red + ',' + (0.82 * p.ea) + ')';
+    ctx.fillRect(Math.round(mp.x - s / 2), Math.round(mp.y - s / 2), s, s);
+  });
+
+  // cursor box on minimap
+  if (m.inside && m.x >= 0) {
+    const boxR = 18;
+    const cb = toMapRect(m.x - boxR, m.y - boxR, boxR * 2, boxR * 2);
+
+    ctx.strokeStyle = 'rgba(' + COL.bone + ',' + (0.85 * p.ea) + ')';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cb.x, cb.y, cb.w, cb.h);
+
+    const mp = toMap(m.x, m.y);
+    ctx.fillStyle = 'rgba(' + COL.bone + ',' + (0.85 * p.ea) + ')';
+    ctx.beginPath(); ctx.arc(mp.x, mp.y, 3, 0, 7); ctx.fill();
+    ctx.strokeStyle = 'rgba(' + COL.blue + ',' + (0.7 * p.ea) + ')';
+    ctx.beginPath(); ctx.arc(mp.x, mp.y, 6, 0, 7); ctx.stroke();
+
+    if (under) {
+      text(under.title.split('·')[0].trim(), cb.x, cb.y - 10, COL.amber + '', 8, 3 * p.ea);
+    }
+  }
+
+  text(state.vw + '×' + state.vh + '  dpr ' + (window.devicePixelRatio || 1), p.x + pad, statsY, COL.bone + '', 11, 0);
+  text('path ' + path.length + ' pts' + (under ? '  → ' + under.title.split('·')[0].trim() : ''),
+    p.x + pad, statsY + 14, COL.dim + '', 10, 0);
+}
+
+function updatePointerIntent() {
+  traceCall('updatePointerIntent');
+  const m = state.mouse;
+  const since = performance.now() - m.lastMove;
+  if (!m.inside) m.intent = 'left viewport';
+  else if (since > 1400) m.intent = 'idle';
+  else if (m.speed > 1400) m.intent = 'rapid motion';
+  else if (m.speed > 400) m.intent = 'circling';
+  else if (m.speed > 60) m.intent = 'hovering';
+  else m.intent = 'hesitating';
+}
+
+function mixCol(a, b, t) {
+  const pa = a.split(',').map(Number), pb = b.split(',').map(Number);
+  return pa.map((v, i) => Math.round(v + (pb[i] - v) * t)).join(', ');
+}
+function heatCol(t) {
+  t = Math.max(0, Math.min(1, t));
+  if (t < 0.33) return mixCol(COL.blue, COL.green, t / 0.33);
+  if (t < 0.66) return mixCol(COL.green, COL.amber, (t - 0.33) / 0.33);
+  return mixCol(COL.amber, COL.red, (t - 0.66) / 0.34);
+}
+
+function drawTopoContours(p) {
+  const ox = p.x + 12, oy = p.inner + 6;
+  const gw = TOPO_GW, gh = TOPO_GH;
+  const cw = (p.w - 24) / gw, ch = (p.h - 52) / gh;
+  let maxDwell = 1, maxH = 0.01;
+  for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+    maxDwell = Math.max(maxDwell, topo.dwell[topoIdx(gx, gy)]);
+    maxH = Math.max(maxH, topoHeightAt(gx, gy));
+  }
+
+  // dwell heat — color intensity ∝ time spent (ms)
+  for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+    const i = topoIdx(gx, gy);
+    const dwellT = topo.dwell[i] / maxDwell;
+    const h = topoHeightAt(gx, gy);
+    const col = h < 0 ? COL.red : heatCol(dwellT);
+    const a = dwellT > 0.01 ? 0.1 + dwellT * 0.38 * p.ea : 0.04 * p.ea;
+    ctx.fillStyle = 'rgba(' + col + ',' + a + ')';
+    ctx.fillRect(ox + gx * cw, oy + gy * ch, cw + 0.5, ch + 0.5);
+  }
+
+  // contour levels with labels
+  const levels = [];
+  for (let lv = 1; lv <= 5; lv++) levels.push(maxH * lv / 5);
+  levels.forEach((lv) => {
+    ctx.strokeStyle = 'rgba(' + COL.bone + ',' + (0.35 * p.ea) + ')';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    let labeled = false;
+    for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+      const h = topoHeightAt(gx, gy);
+      const cx = ox + (gx + 0.5) * cw, cy = oy + (gy + 0.5) * ch;
+      if (gx < gw - 1) {
+        const h2 = topoHeightAt(gx + 1, gy);
+        if ((h >= lv && h2 < lv) || (h < lv && h2 >= lv)) {
+          ctx.moveTo(cx, cy); ctx.lineTo(ox + (gx + 1.5) * cw, cy);
+        }
+      }
+      if (gy < gh - 1) {
+        const h2 = topoHeightAt(gx, gy + 1);
+        if ((h >= lv && h2 < lv) || (h < lv && h2 >= lv)) {
+          ctx.moveTo(cx, cy); ctx.lineTo(cx, oy + (gy + 1.5) * ch);
+        }
+      }
+      if (!labeled && Math.abs(h - lv) < maxH * 0.08 && h > 0.05) {
+        const hi = topoIdx(gx, gy);
+        const sec = (topo.dwell[hi] / 1000).toFixed(1);
+        const lbl = sec + 's  ' + Math.round(topo.cut[hi]) + '⇢ ' + Math.round(topo.crater[hi] * 10) / 10 + '◎';
+        text(lbl, cx - 24, cy - 14, COL.green + '', 8, 3 * p.ea);
+        labeled = true;
+      }
+    }
+    ctx.stroke();
+  });
+
+  // crater markers from clicks
+  state.clicks.slice(-6).forEach((c) => {
+    const { gx, gy } = viewportToTopo(c.x, c.y);
+    const cx = ox + (gx + 0.5) * cw, cy = oy + (gy + 0.5) * ch;
+    ctx.strokeStyle = 'rgba(' + COL.amber + ',' + (0.5 * p.ea) + ')';
+    ctx.beginPath(); ctx.arc(cx, cy, 4, 0, 7); ctx.stroke();
+  });
+
+  text('heat=dwell time (s)  channels=fast move  craters=click  settling=' +
+    (state.idle > 2000 ? 'active' : 'slow'), p.x + 12, p.y + p.h - 18, COL.dim + '', 9, 0);
+}
+
+/* --- windows --------------------------------------------------------------- */
+const windows = [
+  {
+    code: 1, title: 'POINTER · GHOST', fx: 0.54, fy: 0.06, fw: 0.30, fh: 0.16, z: 7,
+    draw(p) {
+      withClip(p, () => {
+        const m = state.mouse;
+        text('x ' + Math.round(m.x) + '  y ' + Math.round(m.y) + '   v ' + Math.round(m.speed) + ' px/s',
+          p.x + 10, p.inner + 6, COL.bone + '', 11, 0);
+        text('intent: ' + m.intent + '   trail: ' + m.path.length, p.x + 10, p.inner + 22, COL.green + '', 11, 4 * p.ea);
+      });
+    }
+  },
+  {
+    code: 2, title: 'VIEWPORT · GEOMETRY', fx: 0.06, fy: 0.50, fw: 0.50, fh: 0.38, z: 4, noDrift: true,
+    draw(p) { withClip(p, () => drawViewportMiniMap(p)); }
+  },
+  {
+    code: 3, title: 'RENDER LOOP · HEARTBEAT', fx: 0.40, fy: 0.64, fw: 0.44, fh: 0.22, z: 6,
+    draw(p) {
+      withClip(p, () => {
+        const hist = state.frame.fpsHist;
+        const gx = p.x + 14, gw = p.w - 28, base = p.y + p.h - 38;
+        line(gx, base, gx + gw, base, COL.dim, 0.3 * p.ea, 1);
+        ctx.strokeStyle = 'rgba(' + COL.green + ',' + (0.7 * p.ea) + ')';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        hist.forEach((f, i) => {
+          const x = gx + (i / Math.max(1, hist.length - 1)) * gw;
+          const spike = (i % 8 === 0) ? (f / 60) * 26 : (Math.sin(i) * 2);
+          const y = base - spike;
+          i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+        });
+        ctx.stroke();
+        text('requestAnimationFrame', p.x + 14, p.inner + 6, COL.dim + '', 11, 0);
+        text('frame ' + state.frame.count, p.x + 14, p.inner + 24, COL.bone + '', 12, 0);
+        text('delta ' + state.frame.delta.toFixed(1) + ' ms', p.x + 180, p.inner + 24, COL.bone + '', 12, 0);
+        text('fps ' + state.frame.fps.toFixed(1), p.x + 300, p.inner + 24, COL.green + '', 13, 6 * p.ea);
+      });
+    }
+  },
+  {
+    code: 4, title: 'INTERACTION · TOPOLOGY', fx: 0.02, fy: 0.10, fw: 0.40, fh: 0.34, z: 8,
+    draw(p) { withClip(p, () => drawTopoContours(p)); }
+  },
+  {
+    code: 5, title: 'EXIT · INTENT', fx: 0.58, fy: 0.02, fw: 0.34, fh: 0.16, z: 7,
+    draw(p) {
+      withClip(p, () => {
+        const ex = state.exitIntent;
+        const pct = Math.round(ex.score * 100);
+        const barX = p.x + 10, barY = p.inner + 22, barW = p.w - 20, barH = 14;
+        text('exit probability  ' + pct + '%', p.x + 10, p.inner + 6, COL.bone + '', 11, 0);
+        ctx.strokeStyle = 'rgba(' + COL.dim + ',' + (0.4 * p.ea) + ')';
+        ctx.strokeRect(barX, barY, barW, barH);
+        const col = pct > 65 ? COL.red : pct > 35 ? COL.amber : COL.green;
+        ctx.fillStyle = 'rgba(' + col + ',' + (0.45 * p.ea) + ')';
+        ctx.fillRect(barX, barY, barW * ex.score, barH);
+        ex.signals.slice(0, 3).forEach((s, i) => {
+          text('· ' + s, p.x + 10, p.inner + 42 + i * 12, COL.dim + '', 9, 0);
+        });
+        if (!ex.signals.length) text('· no exit signals', p.x + 10, p.inner + 42, COL.dim + '', 9, 0);
+      });
+    }
+  },
+  {
+    code: 6, title: 'ORIGIN · GEO SCAN', fx: 0.54, fy: 0.48, fw: 0.32, fh: 0.57, z: 6,
+    draw(p) { withClip(p, () => drawGeoPanel(p)); }
+  },
+  {
+    code: 8, title: 'CANVAS · PIXEL TISSUE', fx: 0.02, fy: 0.30, fw: 0.16, fh: 0.20, z: 5,
+    draw(p) { withClip(p, () => drawPixelTissuePanel(p)); }
+  },
+  {
+    code: 7, title: 'SHA-256 · COLLISION SEARCH', fx: 0.54, fy: 0.02, fw: 0.42, fh: 0.20, z: 7,
+    draw(p) { withClip(p, () => drawComputePanel(p)); }
+  },
+];
+
+/* --- window spread: slow drift toward maximum visible area ---------------- */
+const SPREAD_SPEED = 0.1;
+
+function rectOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
+  const x = Math.max(0, Math.min(ax + aw, bx + bw) - Math.max(ax, bx));
+  const y = Math.max(0, Math.min(ay + ah, by + bh) - Math.max(ay, by));
+  return x * y;
+}
+
+function updateWindowSpread(dt) {
+  traceCall('updateWindowSpread');
+  const vis = windows.filter(w => !w.closed && w.alpha > 0.08 && !w.moved && !w.noDrift);
+  vis.forEach((w) => {
+    applyWinSize(w);
+    if (w.spreadX == null) { w.spreadX = w.fx * state.vw; w.spreadY = w.fy * state.vh; }
+    if (w.spreadVX == null) { w.spreadVX = 0; w.spreadVY = 0; }
+  });
+
+  const t = dt / 16.667;
+  for (const w of vis) {
+    let fx = 0, fy = 0;
+    const cx = w.spreadX + w.w / 2, cy = w.spreadY + w.h / 2;
+
+    for (const o of vis) {
+      if (o === w) continue;
+      const ox = o.spreadX + o.w / 2, oy = o.spreadY + o.h / 2;
+      const dx = cx - ox, dy = cy - oy;
+      const dist = Math.hypot(dx, dy) || 1;
+      const overlap = rectOverlap(w.spreadX, w.spreadY, w.w, w.h, o.spreadX, o.spreadY, o.w, o.h);
+      const push = (overlap / (w.w * w.h + 1)) * 520 + 9000 / (dist * dist + 2500);
+      fx += (dx / dist) * push;
+      fy += (dy / dist) * push;
+    }
+
+    // probe nearby placements and steer toward the most open
+    let bestScore = -Infinity, bestDx = 0, bestDy = 0;
+    const probe = Math.min(state.vw, state.vh) * 0.07;
+    for (let i = 0; i < 16; i++) {
+      const ang = (i / 16) * Math.PI * 2;
+      const tx = Math.max(0, Math.min(state.vw - w.w, w.spreadX + Math.cos(ang) * probe));
+      const ty = Math.max(0, Math.min(state.vh - w.h, w.spreadY + Math.sin(ang) * probe));
+      let score = 0;
+      for (const o of vis) {
+        if (o === w) continue;
+        score -= rectOverlap(tx, ty, w.w, w.h, o.spreadX, o.spreadY, o.w, o.h) * 2;
+      }
+      score += Math.hypot(tx + w.w / 2 - state.vw / 2, ty + w.h / 2 - state.vh / 2) * 0.35;
+      if (score > bestScore) { bestScore = score; bestDx = tx - w.spreadX; bestDy = ty - w.spreadY; }
+    }
+    fx += bestDx * 1.8;
+    fy += bestDy * 1.8;
+
+    const pad = 10;
+    if (w.spreadX < pad) fx += (pad - w.spreadX) * 3;
+    if (w.spreadY < pad) fy += (pad - w.spreadY) * 3;
+    if (w.spreadX + w.w > state.vw - pad) fx -= (w.spreadX + w.w - state.vw + pad) * 3;
+    if (w.spreadY + w.h > state.vh - pad) fy -= (w.spreadY + w.h - state.vh + pad) * 3;
+
+    w.spreadVX = w.spreadVX * 0.93 + fx * 0.0045;
+    w.spreadVY = w.spreadVY * 0.93 + fy * 0.0045;
+    const maxV = 22;
+    w.spreadVX = Math.max(-maxV, Math.min(maxV, w.spreadVX));
+    w.spreadVY = Math.max(-maxV, Math.min(maxV, w.spreadVY));
+    w.spreadX = Math.max(0, Math.min(state.vw - w.w, w.spreadX + w.spreadVX * 0.035 * t * SPREAD_SPEED));
+    w.spreadY = Math.max(0, Math.min(state.vh - w.h, w.spreadY + w.spreadVY * 0.035 * t * SPREAD_SPEED));
+  }
+}
+let revealEnd = 1000;
+windows.forEach((w) => {
+  w.alpha = 0;
+  w.revealAt = revealEnd;
+  revealEnd += Math.round(rrange(1300, 2100));
+});
+
+/* --- main loop ------------------------------------------------------------- */
+function frame(now) {
+  traceCall('frame');
+  try {
+    const f = state.frame;
+    f.delta = now - f.last; f.last = now; f.count++;
+    f.fps = f.fps * 0.9 + (1000 / Math.max(1, f.delta)) * 0.1;
+    f.fpsHist.push(f.fps); if (f.fpsHist.length > 120) f.fpsHist.shift();
+    state.idle = now - state.lastActive;
+    const targetInt = state.idle > 4000 ? 0.35 : 1;
+    state.scanIntensity += (targetInt - state.scanIntensity) * 0.02;
+    state.wheel.energy *= 0.95;
+    updatePointerIntent();
+    updateTopology(f.delta);
+    state.exitIntent = computeExitIntent();
+    updateComputeStats(now);
+    updateWindowSpread(f.delta);
+
+    if (state.compute.collision) {
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, state.vw, state.vh);
+      requestAnimationFrame(frame);
+      return;
+    }
+
+    const elapsed = now - T0;
+    state.revealAlpha += ((elapsed > 1000 ? 1 : 0) - state.revealAlpha) * 0.03;
+    state.htmlScroll += f.delta * 0.012;
+    if (state.htmlLines.length) {
+      const { scrollLines, lh, pad } = sourceLayout();
+      const maxScroll = Math.max(0, scrollLines * lh - state.vh + pad * 2);
+      if (state.htmlScroll > maxScroll) state.htmlScroll = 0;
+    }
+
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, state.vw, state.vh);
+
+    const ea = state.revealAlpha;
+
+    drawHeadline(elapsed);
+    /* back layers — source code sits on the white page */
+    drawHtmlSource(ea);
+    drawTimeLog(ea);
+    drawEventLog(ea);
+
+    /* windows */
+    windows.forEach((w) => {
+      const target = w.closed ? 0 : (elapsed >= w.revealAt ? 1 : 0);
+      w.alpha += (target - w.alpha) * 0.04;
+      applyWinSize(w);
+      let bx, by;
+      if (w.moved) {
+        bx = w.userX; by = w.userY;
+      } else if (w.noDrift) {
+        bx = w.fx * state.vw; by = w.fy * state.vh;
+      } else {
+        if (w.spreadX == null) { w.spreadX = w.fx * state.vw; w.spreadY = w.fy * state.vh; }
+        bx = w.spreadX; by = w.spreadY;
+      }
+      w._x = Math.max(0, Math.min(state.vw - w.w, bx));
+      w._y = Math.max(0, Math.min(state.vh - w.h, by));
+    });
+
+    const geoWin = windows.find(w => w.code === 2);
+    const geoZ = geoWin && !geoWin.closed && geoWin.alpha > 0.05 ? geoWin.z : Infinity;
+    const geoPanel = geoWin && geoWin._x != null && geoWin.alpha > 0.05 && !geoWin.closed ? {
+      x: geoWin._x, y: geoWin._y, w: geoWin.w, h: geoWin.h,
+      ea: geoWin.alpha * state.scanIntensity,
+      inner: geoWin._y + 26,
+    } : null;
+    const linkUnder = state.mouse.inside && state.mouse.x >= 0 && geoWin
+      ? topWindowAt(state.mouse.x, state.mouse.y, geoWin) : null;
+    let linksDrawn = false;
+
+    windows.slice().sort((a, b) => a.z - b.z).forEach((w) => {
+      if (w.alpha < 0.01) return;
+      if (!linksDrawn && geoPanel && w.z > geoZ) {
+        drawGeometryWindowLinks(geoPanel, linkUnder);
+        linksDrawn = true;
+      }
+      const p = panel(w, w.alpha);
+      ctx.globalCompositeOperation = 'lighter';
+      w.draw(p);
+      ctx.globalCompositeOperation = 'source-over';
+      if (linkUnder && w === linkUnder) drawGeometryTargetCorners(w, p.ea);
+    });
+    if (!linksDrawn && geoPanel) drawGeometryWindowLinks(geoPanel, linkUnder);
+
+    /* bare layers on top of windows but ghost stays visible everywhere */
+    drawPointerGhost(ea);
+  } catch (err) {
+    logEvent('loop error: ' + String(err && err.message || err).slice(0, 28));
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  requestAnimationFrame(frame);
+}
+
+resize();
+loadHtmlSource();
+loadGeo();
+startComputeWorkers();
+document.fonts.load(headlineSize() + 'px ' + HEADLINE_FONT).catch(() => {});
+logEvent('scan initialized');
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

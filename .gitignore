@@ -1,0 +1,11 @@
+# Data & media
+data/
+output/
+*.mp4
+*.json
+*.rle
+
+# Python
+.venv/
+__pycache__/
+*.pyc

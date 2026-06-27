@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RLE · Recursive Game of Life</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; color: #cfe; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; touch-action: none; }
+  #c { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  #panel {
+    position: fixed; top: 12px; left: 12px; z-index: 10;
+    background: rgba(6,12,16,0.62); border: 1px solid rgba(120,220,230,0.18);
+    border-radius: 10px; padding: 12px 14px; font-size: 12px; line-height: 1.5;
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    width: 250px; user-select: none;
+  }
+  #panel h1 { font-size: 12px; letter-spacing: 1px; color: #7fe; font-weight: 600; margin-bottom: 8px; text-transform: uppercase; }
+  #panel .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 5px 0; }
+  #panel label { color: #9bd; opacity: 0.85; }
+  #panel input[type=range] { width: 110px; accent-color: #2dd; }
+  #panel select, #panel button {
+    background: rgba(20,40,48,0.8); color: #bff; border: 1px solid rgba(120,220,230,0.25);
+    border-radius: 6px; padding: 3px 7px; font-family: inherit; font-size: 11px; cursor: pointer;
+  }
+  #panel button:hover { background: rgba(40,80,90,0.9); }
+  #panel button.on { background: #1aa; color: #021; border-color: #2ee; }
+  #panel select { width: 150px; }
+  #stat { color: #6cd; opacity: 0.75; font-size: 11px; margin-top: 8px; border-top: 1px solid rgba(120,220,230,0.12); padding-top: 6px; }
+  #hint { position: fixed; bottom: 10px; left: 12px; z-index: 10; font-size: 11px; color: #5ab; opacity: 0.55; }
+  #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; z-index: 20;
+         background: rgba(0,0,0,0.85); color: #fbb; font-size: 14px; text-align: center; padding: 40px; line-height: 1.7; }
+  #err code { color: #7fe; }
+  .toggle-collapsed #body { display: none; }
+  #collapse { float: right; cursor: pointer; color: #6cd; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="panel">
+  <h1>Recursive Life <span id="collapse">[–]</span></h1>
+  <div id="body">
+    <div class="row">
+      <label>pattern</label>
+      <select id="file">
+        <option value="data/rle/jomp_ticker.rle">jomp_ticker</option>
+        <option value="data/rle/jomp_ticker_slow_destroy.rle">jomp_ticker_slow_destroy</option>
+      </select>
+    </div>
+    <div class="row">
+      <label>step 10^<span id="stepExp">0</span></label>
+      <input id="step" type="range" min="0" max="3" step="1" value="0">
+    </div>
+    <div class="row">
+      <label>zoom speed</label>
+      <input id="zspeed" type="range" min="0" max="100" step="1" value="22">
+    </div>
+    <div class="row">
+      <label>recursion depth</label>
+      <input id="depth" type="range" min="2" max="7" step="1" value="5">
+    </div>
+    <div class="row">
+      <button id="auto" class="on">auto-zoom ◀▶</button>
+      <button id="dir">in ▸</button>
+    </div>
+    <div class="row">
+      <button id="pause">pause sim</button>
+      <button id="reset">reset view</button>
+    </div>
+    <div id="stat">loading…</div>
+  </div>
+</div>
+<div id="hint">wheel = zoom · drag = pan · click = dive into a living cell</div>
+<div id="err"></div>
+
+<script>
+"use strict";
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, premultipliedAlpha: false, powerPreference: 'high-performance' });
+const statEl = document.getElementById('stat');
+const errEl = document.getElementById('err');
+
+function fatal(msg) {
+  errEl.style.display = 'flex';
+  errEl.innerHTML = msg;
+}
+if (!gl) {
+  fatal("WebGL2 is not available in this browser.");
+  throw new Error("no webgl2");
+}
+
+/* ----------------------------------------------------------------------------
+   RLE PARSER
+   ------------------------------------------------------------------------- */
+function parseRLE(text) {
+  let w = 0, h = 0;
+  const cells = []; // [x, y]
+  const lines = text.split(/\r?\n/);
+  let dataStart = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i].trim();
+    if (ln.startsWith('#') || ln === '') { dataStart = i + 1; continue; }
+    const m = ln.match(/x\s*=\s*(\d+)\s*,\s*y\s*=\s*(\d+)/i);
+    if (m) { w = +m[1]; h = +m[2]; dataStart = i + 1; break; }
+    dataStart = i; break;
+  }
+  const data = lines.slice(dataStart).join('');
+  let x = 0, y = 0, num = '';
+  for (let i = 0; i < data.length; i++) {
+    const ch = data[i];
+    if (ch >= '0' && ch <= '9') { num += ch; continue; }
+    const cnt = num === '' ? 1 : parseInt(num, 10); num = '';
+    if (ch === 'b') { x += cnt; }
+    else if (ch === 'o') { for (let k = 0; k < cnt; k++) cells.push(x + k, y); x += cnt; }
+    else if (ch === '$') { y += cnt; x = 0; }
+    else if (ch === '!') break;
+  }
+  if (!w || !h) {
+    let mx = 0, my = 0;
+    for (let i = 0; i < cells.length; i += 2) { if (cells[i] > mx) mx = cells[i]; if (cells[i+1] > my) my = cells[i+1]; }
+    w = mx + 1; h = my + 1;
+  }
+  return { w, h, cells };
+}
+
+/* ----------------------------------------------------------------------------
+   SHADERS
+   ------------------------------------------------------------------------- */
+const VS = `#version 300 es
+void main(){
+  vec2 p = vec2((gl_VertexID == 2) ? 3.0 : -1.0, (gl_VertexID == 1) ? 3.0 : -1.0);
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+
+// Game of Life step (B3/S23) on a torus.
+const STEP_FS = `#version 300 es
+precision highp float;
+uniform highp sampler2D uState;
+uniform ivec2 uSize;
+out vec4 outColor;
+int cell(ivec2 p){
+  p = (p + uSize) % uSize;
+  return texelFetch(uState, p, 0).r > 0.5 ? 1 : 0;
+}
+void main(){
+  ivec2 c = ivec2(gl_FragCoord.xy);
+  int n = cell(c + ivec2(-1,-1)) + cell(c + ivec2(0,-1)) + cell(c + ivec2(1,-1))
+        + cell(c + ivec2(-1, 0))                          + cell(c + ivec2(1, 0))
+        + cell(c + ivec2(-1, 1)) + cell(c + ivec2(0, 1)) + cell(c + ivec2(1, 1));
+  int s = cell(c);
+  int alive = (s == 1) ? ((n == 2 || n == 3) ? 1 : 0) : ((n == 3) ? 1 : 0);
+  outColor = vec4(float(alive), 0.0, 0.0, 1.0);
+}`;
+
+// Recursive self-similar zoom renderer.
+const RENDER_FS = `#version 300 es
+precision highp float;
+uniform vec2  uRes;
+uniform float uF;          // fractional zoom within current octave [0,1)
+uniform int   uParity;     // current outer octave parity (b & 1)
+uniform float uGrid;       // grid cells per side (== octave zoom factor K)
+uniform float uLog2Grid;   // log2(uGrid)
+uniform float uLog2Min;    // log2(min(uRes))
+uniform vec2  uFocus;      // view centre in tile uv (pans toward a live cell as we dive)
+uniform float uTime;
+uniform int   uDepth;      // number of nested levels to render
+uniform sampler2D uA;      // sim parity 0
+uniform sampler2D uB;      // sim parity 1
+out vec4 frag;
+
+float samp(int parity, vec2 uv, float lod){
+  return (parity == 0) ? textureLod(uA, uv, lod).r : textureLod(uB, uv, lod).r;
+}
+// exact (vector-crisp) cell value at uv, independent of zoom (no mip blur)
+float cellAt(int parity, vec2 uv){
+  int g = int(uGrid + 0.5);
+  ivec2 c = clamp(ivec2(floor(fract(uv) * uGrid)), ivec2(0), ivec2(g - 1, g - 1));
+  return (parity == 0) ? texelFetch(uA, c, 0).r : texelFetch(uB, c, 0).r;
+}
+
+vec3 palette(float d, int level){
+  d = clamp(d, 0.0, 1.0);
+  // classic black & white: dim grey -> white as density rises
+  float g = mix(0.22, 0.6, smoothstep(0.0, 0.5, d));
+  g = mix(g, 1.0, smoothstep(0.5, 1.0, d));
+  return vec3(g);
+}
+
+void main(){
+  float minRes = min(uRes.x, uRes.y);
+  vec2 p = (gl_FragCoord.xy - 0.5 * uRes) / minRes;   // y up, tile spans 1 unit at f=0
+
+  // uFocus is the view centre; it pans from the viewport centre toward the
+  // nearest live cell as we dive, so f=1 lands exactly on a living cell.
+  float magF = pow(uGrid, uF);                        // 1 .. K across one octave
+  vec2 uv = uFocus + p / magF;
+
+  float maxLod = uLog2Grid;
+  vec3 col = vec3(0.0);
+  float vis = 1.0;
+
+  // Walk the nested levels front-to-back. Each level is shown only while its
+  // cells are around screen-scale (driven by the unclamped LOD); once you zoom
+  // *inside* a living cell it turns into a transparent window and the grid one
+  // level deeper comes into focus. Dead regions are a hard void (no fade).
+  for (int d = 0; d < 8; d++){
+    if (d >= uDepth) break;
+    int par = (uParity + d) & 1;
+    float rawLod = (1.0 - uF + float(d)) * uLog2Grid - uLog2Min;
+    float lod = clamp(rawLod, 0.0, maxLod);
+    vec2 fuv = fract(uv);
+
+    // Smooth density (mip) -- used when cells are sub-pixel (zoomed out / deep).
+    float dv   = samp(par, fuv, lod);
+    float dens = samp(par, fuv, clamp(rawLod + 2.5, 0.0, maxLod));  // stable local presence
+
+    // Crisp vector cell -- used when cells are bigger than a pixel (zoomed in).
+    // texelFetch gives the exact on/off cell, and an fwidth-based square edge
+    // keeps it perfectly sharp (with thin grid gaps) at any magnification.
+    float cv = cellAt(par, uv);
+    vec2 cellUV = fuv * uGrid;
+    vec2 lp = fract(cellUV);
+    float px = max(fwidth(cellUV.x), fwidth(cellUV.y)) + 1e-5;
+    float m  = max(abs(lp.x - 0.5), abs(lp.y - 0.5));            // 0 centre .. 0.5 edge
+    float edge = clamp(px, 0.004, 0.16);
+    float sq = 1.0 - smoothstep(0.47 - edge, 0.47 + edge, m);    // sharp square, AA, grid gap
+    float crispCov = cv * sq;
+
+    // crisp when this level's cells are screen-scale or larger, density otherwise
+    float crispness = 1.0 - smoothstep(-0.5, 1.5, rawLod);
+    float densCov   = smoothstep(0.10, 0.5, dv);
+    float cov = mix(densCov, crispCov, crispness);
+
+    float pres = smoothstep(0.015, 0.20, dens);                 // is there life around here
+    // Visible band: a level owns the screen while we see many of its cells, and
+    // only hands off once a single cell fills the screen (rawLod ~ -log2(minRes)),
+    // at which point that cell becomes a transparent window onto the level inside.
+    float own = smoothstep(-uLog2Min, -uLog2Min + 3.0, rawLod) * (1.0 - smoothstep(maxLod - 1.0, maxLod + 2.0, rawLod));
+
+    float val = max(mix(dv, cv, crispness), dens * 0.6);
+    vec3 cc = palette(val, d);
+    float halo = samp(par, fuv, min(lod + 2.0, maxLod));        // soft bloom around cells
+
+    col += vis * own * (cc * cov + palette(halo, d) * halo * 0.20);
+    float opacity = own * clamp(cov, 0.0, 1.0);
+    vis *= (1.0 - opacity);
+
+    if (pres < 0.03) break;        // dead region -> void, stop descending
+    if (vis < 0.01) break;         // an in-focus living cell fully occludes the rest
+    uv *= uGrid;                    // descend one level (fract() re-tiles next sample)
+  }
+
+  col *= 1.35;
+  col = col / (1.0 + col);                // tone map -> keeps glow clean
+
+  vec2 q = gl_FragCoord.xy / uRes - 0.5;
+  float vig = smoothstep(1.05, 0.25, length(q));
+  col *= mix(0.7, 1.0, vig);
+  col += vec3(0.014);                      // faint neutral ambient so the void isn't dead black
+
+  frag = vec4(pow(col, vec3(0.85)), 1.0);
+}`;
+
+/* ----------------------------------------------------------------------------
+   GL HELPERS
+   ------------------------------------------------------------------------- */
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(s) + "\n" + src);
+  }
+  return s;
+}
+function program(vsSrc, fsSrc) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(p));
+  }
+  return p;
+}
+
+let stepProg, renderProg, stepU = {}, renderU = {};
+try {
+  stepProg = program(VS, STEP_FS);
+  renderProg = program(VS, RENDER_FS);
+} catch (e) {
+  fatal("Shader error:<br><code>" + String(e.message).replace(/\n/g, "<br>") + "</code>");
+  throw e;
+}
+stepU.state = gl.getUniformLocation(stepProg, 'uState');
+stepU.size = gl.getUniformLocation(stepProg, 'uSize');
+for (const n of ['uRes','uF','uParity','uGrid','uLog2Grid','uLog2Min','uFocus','uTime','uDepth','uA','uB']) {
+  renderU[n] = gl.getUniformLocation(renderProg, n);
+}
+
+const vao = gl.createVertexArray();
+
+// linear/mip sampler used only at render time (texture params stay NEAREST for texelFetch)
+const linSampler = gl.createSampler();
+gl.samplerParameteri(linSampler, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+gl.samplerParameteri(linSampler, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.samplerParameteri(linSampler, gl.TEXTURE_WRAP_S, gl.REPEAT);
+gl.samplerParameteri(linSampler, gl.TEXTURE_WRAP_T, gl.REPEAT);
+
+/* ----------------------------------------------------------------------------
+   SIMULATION STATE
+   ------------------------------------------------------------------------- */
+let GRID = 0;             // cells per side
+let sims = null;          // two ping-pong simulations (parity 0 & 1)
+let focus = [0.5, 0.5];   // dive target (tile uv, a live cell center)
+const WARMUP_STEPS = 100; // generations to advance the sim at load, so it starts mid-progress
+
+function makeTex() {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, GRID, GRID, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function uploadTex(t, data) {
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, GRID, GRID, 0, gl.RED, gl.UNSIGNED_BYTE, data);
+  gl.generateMipmap(gl.TEXTURE_2D);
+}
+function makeSim(data) {
+  const tex = [makeTex(), makeTex()];
+  const fbo = [gl.createFramebuffer(), gl.createFramebuffer()];
+  for (let i = 0; i < 2; i++) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[i]);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex[i], 0);
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  const s = { tex, fbo, cur: 0 };
+  uploadTex(tex[0], data);
+  uploadTex(tex[1], data);
+  return s;
+}
+function destroySims() {
+  if (!sims) return;
+  for (const s of sims) { for (const t of s.tex) gl.deleteTexture(t); for (const f of s.fbo) gl.deleteFramebuffer(f); }
+  sims = null;
+}
+
+function buildFromRLE(rle) {
+  const { cells } = rle;
+  // Use the live bounding box (the declared grid is mostly empty for ticker
+  // patterns). Pack that content edge-to-edge across a square grid so the whole
+  // world -- and therefore every recursion level -- teems with life.
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < cells.length; i += 2) {
+    const x = cells[i], y = cells[i + 1];
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+  }
+  if (!isFinite(minX)) { minX = minY = 0; maxX = maxY = 1; }
+  const bw = maxX - minX + 1, bh = maxY - minY + 1;
+  // square grid sized to the larger box dimension
+  GRID = Math.max(96, Math.max(bw, bh));
+  if (GRID % 2) GRID++;
+  const data = new Uint8Array(GRID * GRID);
+  const txN = Math.ceil(GRID / bw) + 1;
+  const tyN = Math.ceil(GRID / bh) + 1;
+  for (let i = 0; i < cells.length; i += 2) {
+    const cx = cells[i] - minX, cy = cells[i + 1] - minY;
+    for (let ty = 0; ty < tyN; ty++) {
+      const yTop = cy + ty * bh;
+      if (yTop >= GRID) break;
+      const gy = GRID - 1 - yTop;            // flip so the pattern is upright (GL v is up)
+      const row = gy * GRID;
+      for (let tx = 0; tx < txN; tx++) {
+        const gx = cx + tx * bw;
+        if (gx >= GRID) break;
+        data[row + gx] = 255;
+      }
+    }
+  }
+  // density blocks to choose a dive target inside a busy, central region
+  const BS = 48;
+  const nb = Math.ceil(GRID / BS);
+  const dens = new Int32Array(nb * nb);
+  let firstInBlock = new Int32Array(nb * nb).fill(-1);
+  for (let p = 0; p < data.length; p++) {
+    if (!data[p]) continue;
+    const gx = p % GRID, gy = (p / GRID) | 0;
+    const b = ((gy / BS) | 0) * nb + ((gx / BS) | 0);
+    dens[b]++;
+    if (firstInBlock[b] < 0) firstInBlock[b] = p;
+  }
+  // pick densest block, then a live cell within it nearest the grid centre
+  let best = -1, bestScore = -1;
+  const cc = GRID / 2;
+  for (let b = 0; b < dens.length; b++) {
+    if (!dens[b]) continue;
+    const bx = (b % nb) * BS + BS / 2, by = ((b / nb) | 0) * BS + BS / 2;
+    const dist = Math.hypot(bx - cc, by - cc) / GRID;
+    const score = dens[b] - dist * 30;       // favour dense + central
+    if (score > bestScore) { bestScore = score; best = b; }
+  }
+  let fx = (GRID >> 1), fy = (GRID >> 1);
+  if (best >= 0 && firstInBlock[best] >= 0) {
+    // find the live cell in that block closest to grid centre for a stable dive
+    const bx0 = (best % nb) * BS, by0 = ((best / nb) | 0) * BS;
+    let bd = 1e18;
+    for (let yy = by0; yy < Math.min(by0 + BS, GRID); yy++) {
+      for (let xx = bx0; xx < Math.min(bx0 + BS, GRID); xx++) {
+        if (data[yy * GRID + xx]) {
+          const dd = (xx - cc) * (xx - cc) + (yy - cc) * (yy - cc);
+          if (dd < bd) { bd = dd; fx = xx; fy = yy; }
+        }
+      }
+    }
+  }
+  // Recenter the busiest living region on the grid centre (toroidal roll). Then
+  // the centre is alive at *every* octave, so diving into the centre cell always
+  // lands on living content one level deeper -- the recursion never goes empty.
+  const sx = Math.round(GRID / 2 - fx), sy = Math.round(GRID / 2 - fy);
+  if (sx || sy) {
+    const shifted = new Uint8Array(GRID * GRID);
+    for (let y = 0; y < GRID; y++) {
+      const ny = (((y + sy) % GRID) + GRID) % GRID;
+      const srow = y * GRID, drow = ny * GRID;
+      for (let x = 0; x < GRID; x++) {
+        if (data[srow + x]) {
+          const nx = (((x + sx) % GRID) + GRID) % GRID;
+          shifted[drow + nx] = 255;
+        }
+      }
+    }
+    data.set(shifted);
+  }
+  const ctrCell = GRID >> 1;
+  focus = [(ctrCell + 0.5) / GRID, (ctrCell + 0.5) / GRID];
+
+  destroySims();
+  sims = [makeSim(data), makeSim(data)];
+  // Start the simulation a little way into its progress rather than from the
+  // static seed, so there's immediate motion on screen.
+  for (const s of sims) { stepSim(s, WARMUP_STEPS); refreshMips(s); }
+  resetView();
+  statusInfo.grid = GRID; statusInfo.w = bw; statusInfo.h = bh; statusInfo.live = cells.length / 2;
+}
+
+/* ----------------------------------------------------------------------------
+   STEPPING
+   ------------------------------------------------------------------------- */
+function stepSim(s, n) {
+  if (n <= 0) return;
+  gl.useProgram(stepProg);
+  gl.bindVertexArray(vao);
+  gl.uniform2i(stepU.size, GRID, GRID);
+  gl.viewport(0, 0, GRID, GRID);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindSampler(0, null);
+  gl.uniform1i(stepU.state, 0);
+  for (let i = 0; i < n; i++) {
+    const src = s.cur, dst = 1 - s.cur;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, s.fbo[dst]);
+    gl.bindTexture(gl.TEXTURE_2D, s.tex[src]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    s.cur = dst;
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+function refreshMips(s) {
+  gl.bindTexture(gl.TEXTURE_2D, s.tex[s.cur]);
+  gl.generateMipmap(gl.TEXTURE_2D);
+}
+
+// Read a window of the given simulation around a tile-uv point and return the
+// nearest live cell centre (tile uv), or null if none is found in the window.
+let focusBuf = null, focusBufW = 0;
+function findFocusNear(sim, cx, cy) {
+  if (!sim) return null;
+  const W = Math.min(420, GRID);
+  if (focusBufW !== W) { focusBuf = new Uint8Array(W * W * 4); focusBufW = W; }
+  cx -= Math.floor(cx); cy -= Math.floor(cy);                 // wrap into [0,1)
+  let x0 = Math.round(cx * GRID - W / 2);
+  let y0 = Math.round(cy * GRID - W / 2);
+  x0 = Math.max(0, Math.min(GRID - W, x0));
+  y0 = Math.max(0, Math.min(GRID - W, y0));
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sim.fbo[sim.cur]);
+  gl.readPixels(x0, y0, W, W, gl.RGBA, gl.UNSIGNED_BYTE, focusBuf);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  const tcx = cx * GRID - x0, tcy = cy * GRID - y0;            // window-local search centre
+  let bestD = 1e18, bx = -1, by = -1;
+  for (let yy = 0; yy < W; yy++) {
+    for (let xx = 0; xx < W; xx++) {
+      if (focusBuf[(yy * W + xx) * 4] > 127) {
+        const dx = xx + 0.5 - tcx, dy = yy + 0.5 - tcy;
+        const dd = dx * dx + dy * dy;
+        if (dd < bestD) { bestD = dd; bx = x0 + xx; by = y0 + yy; }
+      }
+    }
+  }
+  if (bx < 0) return null;
+  return [(bx + 0.5) / GRID, (by + 0.5) / GRID];
+}
+
+/* ----------------------------------------------------------------------------
+   VIEW / INTERACTION STATE
+   ------------------------------------------------------------------------- */
+const view = { t: 0.0, panOffset: [0, 0], depth: 5, autoZoom: true, dir: 1, simRun: true, baseSteps: 1, zSpeed: 0.22, acc: [0, 0] };
+let probeT = null;
+let lastOctave = -999, focusTick = 0, focusDirty = true;
+const statusInfo = { grid: 0, w: 0, h: 0, live: 0, fps: 0 };
+
+function resetView() {
+  view.t = (probeT !== null) ? probeT : 0.0;
+  view.panOffset = [0, 0]; view.acc = [0, 0];
+  lastOctave = -999; focusDirty = true;
+}
+
+/* ----------------------------------------------------------------------------
+   MAIN LOOP
+   ------------------------------------------------------------------------- */
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const w = Math.floor(innerWidth * dpr), h = Math.floor(innerHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+window.addEventListener('resize', resize);
+resize();
+
+let lastT = performance.now(), fpsAcc = 0, fpsN = 0;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (now - lastT) / 1000); lastT = now;
+  fpsAcc += dt; fpsN++;
+  if (fpsAcc > 0.5) { statusInfo.fps = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0; updateStatus(); }
+
+  if (!sims) return;
+
+  // continuous zoom; t >= 0 (whole tile is the zoomed-out limit)
+  if (view.autoZoom) view.t += view.dir * view.zSpeed * dt;
+  if (view.t < 0) view.t = 0;
+
+  const b = Math.floor(view.t);
+  const f = view.t - b;
+  const parity = b & 1;
+  const outerParity = b & 1, innerParity = (b + 1) & 1;
+
+  // time dilation: the level you are settling into slows; what is inside speeds
+  // up. Fractional rates are accumulated so it stays smooth even at 1 step/frame.
+  if (view.simRun) {
+    const base = view.baseSteps;
+    view.acc[outerParity] += base * (1.0 - 0.85 * f);          // current level slows as f -> 1
+    view.acc[innerParity] += base * (0.5 + 1.6 * f);           // inner level accelerates as f -> 1
+    const no = Math.floor(view.acc[outerParity]); view.acc[outerParity] -= no;
+    const ni = Math.floor(view.acc[innerParity]); view.acc[innerParity] -= ni;
+    stepSim(sims[outerParity], no);
+    stepSim(sims[innerParity], ni);
+  }
+  refreshMips(sims[0]);
+  refreshMips(sims[1]);
+
+  // Dive target: the nearest live cell to the viewport centre (+ pan). The pan
+  // offset resets each octave so multi-octave auto-zoom stays seamless.
+  if (b !== lastOctave) { view.panOffset = [0, 0]; lastOctave = b; focusDirty = true; }
+  const searchX = 0.5 + view.panOffset[0], searchY = 0.5 + view.panOffset[1];
+  // Retarget while still zoomed out (f < APPROACH) or on demand; freeze during the
+  // committed dive so the descent is stable.
+  const APPROACH = 0.4;
+  if (focusDirty || (view.autoZoom && f < APPROACH && (focusTick % 5 === 0))) {
+    const nf = findFocusNear(sims[outerParity], searchX, searchY);
+    if (nf) focus = nf;
+    focusDirty = false;
+  }
+  focusTick++;
+  // Front-load the pan: glide from the viewport centre onto the living cell
+  // during the zoomed-out approach (where the whole tile is visible, so we never
+  // sweep through black), then zoom straight in and land on it exactly at f=1.
+  const a = Math.min(1, f / APPROACH);
+  const sf = a * a * (3.0 - 2.0 * a);   // smoothstep, reaches 1 by f = APPROACH
+  const viewCx = searchX + (focus[0] - searchX) * sf;
+  const viewCy = searchY + (focus[1] - searchY) * sf;
+
+  // render
+  resize();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(renderProg);
+  gl.bindVertexArray(vao);
+
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sims[0].tex[sims[0].cur]); gl.bindSampler(0, linSampler); gl.uniform1i(renderU.uA, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, sims[1].tex[sims[1].cur]); gl.bindSampler(1, linSampler); gl.uniform1i(renderU.uB, 1);
+
+  const minRes = Math.min(canvas.width, canvas.height);
+  gl.uniform2f(renderU.uRes, canvas.width, canvas.height);
+  gl.uniform1f(renderU.uF, f);
+  gl.uniform1i(renderU.uParity, parity);
+  gl.uniform1f(renderU.uGrid, GRID);
+  gl.uniform1f(renderU.uLog2Grid, Math.log2(GRID));
+  gl.uniform1f(renderU.uLog2Min, Math.log2(minRes));
+  gl.uniform2f(renderU.uFocus, viewCx, viewCy);
+  gl.uniform1f(renderU.uTime, now / 1000);
+  gl.uniform1i(renderU.uDepth, view.depth);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindSampler(0, null); gl.bindSampler(1, null);
+}
+
+function updateStatus() {
+  const b = Math.floor(view.t), f = (view.t - b);
+  statEl.innerHTML =
+    `grid ${statusInfo.grid}² · box ${statusInfo.w}×${statusInfo.h}<br>` +
+    `octave ${b} · f ${f.toFixed(2)} · depth ${view.depth}<br>` +
+    `step 10^${Math.round(Math.log10(view.baseSteps))} (${view.baseSteps}/frame) · ${statusInfo.fps} fps`;
+}
+
+/* ----------------------------------------------------------------------------
+   UI
+   ------------------------------------------------------------------------- */
+const stepSlider = document.getElementById('step');
+const stepExp = document.getElementById('stepExp');
+stepSlider.addEventListener('input', () => {
+  const e = +stepSlider.value; stepExp.textContent = e; view.baseSteps = Math.pow(10, e); updateStatus();
+});
+document.getElementById('zspeed').addEventListener('input', e => { view.zSpeed = +e.target.value / 100; });
+document.getElementById('depth').addEventListener('input', e => { view.depth = +e.target.value; updateStatus(); });
+const autoBtn = document.getElementById('auto');
+autoBtn.addEventListener('click', () => { view.autoZoom = !view.autoZoom; autoBtn.classList.toggle('on', view.autoZoom); });
+const dirBtn = document.getElementById('dir');
+dirBtn.addEventListener('click', () => { view.dir *= -1; dirBtn.textContent = view.dir > 0 ? 'in ▸' : 'out ◂'; });
+const pauseBtn = document.getElementById('pause');
+pauseBtn.addEventListener('click', () => { view.simRun = !view.simRun; pauseBtn.textContent = view.simRun ? 'pause sim' : 'resume sim'; pauseBtn.classList.toggle('on', !view.simRun); });
+document.getElementById('reset').addEventListener('click', resetView);
+const fileSel = document.getElementById('file');
+fileSel.addEventListener('change', () => loadFile(fileSel.value));
+document.getElementById('collapse').addEventListener('click', () => {
+  document.getElementById('panel').classList.toggle('toggle-collapsed');
+  document.getElementById('collapse').textContent = document.getElementById('panel').classList.contains('toggle-collapsed') ? '[+]' : '[–]';
+});
+
+// wheel zoom
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  view.autoZoom = false; autoBtn.classList.remove('on');
+  view.t = Math.max(0, view.t - e.deltaY * 0.0015);
+}, { passive: false });
+
+// helpers to map a screen point to the world (tile uv) under it
+function viewCenterNow() {
+  const f = view.t - Math.floor(view.t);
+  const a = Math.min(1, f / 0.4);
+  const sf = a * a * (3.0 - 2.0 * a);
+  const scx = 0.5 + view.panOffset[0], scy = 0.5 + view.panOffset[1];
+  return [scx + (focus[0] - scx) * sf, scy + (focus[1] - scy) * sf];
+}
+function screenToWorld(clientX, clientY) {
+  const minRes = Math.min(canvas.width, canvas.height);
+  const dpr = canvas.width / innerWidth;
+  const px = (clientX * dpr - 0.5 * canvas.width) / minRes;
+  const py = -((clientY * dpr - 0.5 * canvas.height) / minRes);
+  const f = view.t - Math.floor(view.t);
+  const magF = Math.pow(GRID, f);
+  const vc = viewCenterNow();
+  return [vc[0] + px / magF, vc[1] + py / magF];
+}
+
+// drag to pan (moves the viewport; the dive re-targets the nearest live cell)
+let dragging = false, lx = 0, ly = 0, moved = 0;
+canvas.addEventListener('pointerdown', e => { dragging = true; moved = 0; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const minRes = Math.min(canvas.width, canvas.height);
+  const dpr = canvas.width / innerWidth;
+  const dx = (e.clientX - lx) * dpr, dy = (e.clientY - ly) * dpr;
+  moved += Math.abs(dx) + Math.abs(dy);
+  const f = view.t - Math.floor(view.t);
+  const magF = Math.pow(GRID, f);
+  view.panOffset[0] -= (dx / minRes) / magF;
+  view.panOffset[1] += (dy / minRes) / magF;
+  focusDirty = true;
+  lx = e.clientX; ly = e.clientY;
+});
+canvas.addEventListener('pointerup', e => {
+  dragging = false;
+  if (moved < 4) {
+    // click: re-centre the dive on the living structure under the cursor
+    const w = screenToWorld(e.clientX, e.clientY);
+    view.panOffset = [w[0] - 0.5, w[1] - 0.5];
+    focusDirty = true;
+  }
+});
+
+// keyboard
+window.addEventListener('keydown', e => {
+  if (e.key === ' ') { e.preventDefault(); view.autoZoom = !view.autoZoom; autoBtn.classList.toggle('on', view.autoZoom); }
+  else if (e.key === '=' || e.key === '+') view.t += 0.1;
+  else if (e.key === '-' || e.key === '_') view.t = Math.max(0, view.t - 0.1);
+});
+
+/* ----------------------------------------------------------------------------
+   LOADING
+   ------------------------------------------------------------------------- */
+async function loadFile(path) {
+  statEl.textContent = 'loading ' + path + ' …';
+  try {
+    const res = await fetch(path, { cache: 'no-cache' });
+    if (!res.ok) throw new Error(res.status + ' ' + res.statusText);
+    const text = await res.text();
+    const rle = parseRLE(text);
+    buildFromRLE(rle);
+    errEl.style.display = 'none';
+    updateStatus();
+  } catch (err) {
+    fatal(
+      "Could not load <code>" + path + "</code> &mdash; " + err.message +
+      "<br><br>Open this page through a local server so the RLE files can be fetched, e.g.:<br><br>" +
+      "<code>python3 serve_cursor.py</code><br>then visit <code>http://127.0.0.1:8765/rle.html</code><br><br>" +
+      "or:&nbsp; <code>python3 -m http.server</code> in this folder.<br><br>" +
+      "You can also drag a <code>.rle</code> file onto the window."
+    );
+  }
+}
+
+// drag & drop a local .rle file
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  const file = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try { buildFromRLE(parseRLE(reader.result)); errEl.style.display = 'none'; updateStatus(); }
+    catch (err) { fatal("Failed to parse dropped file: " + err.message); }
+  };
+  reader.readAsText(file);
+});
+
+// optional probe overrides for headless validation: ?steps=1&t=0.6&noauto=1&maxframes=8
+(function applyProbeParams(){
+  const q = new URLSearchParams(location.search);
+  if (q.has('steps')) { const s = +q.get('steps'); view.baseSteps = s; }
+  if (q.has('t')) { probeT = +q.get('t'); view.t = probeT; }
+  if (q.has('noauto')) view.autoZoom = false;
+  if (q.has('depth')) view.depth = +q.get('depth');
+  if (q.has('maxframes')) {
+    let left = +q.get('maxframes');
+    const _f = window.requestAnimationFrame;
+    window.requestAnimationFrame = function (cb) { if (left-- <= 0) return 0; return _f(cb); };
+  }
+})();
+
+requestAnimationFrame(frame);
+loadFile(fileSel.value);
+</script>
+</body>
+</html>

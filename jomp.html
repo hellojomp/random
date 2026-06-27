@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Letter Boids</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #fff; touch-action: none; }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <script>
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+
+    const LOREM = [
+      'Hello, my name is Jasmin Omanovic and this is my work. What am I doing here? Where did I come from? Where am I going?',
+      'There will be no answers here. Here there will be only questions, like did he make these things? did he do this? did he do that?',
+      'I don\'t know. I don\'t know. I don\'t know.',
+      'I don\'t know. I don\'t know. I don\'t know.',
+    ];
+
+    const THRESH = 0.7;
+    const CLAUSE_R2 = 140 * 140;
+    const CURSOR_R = 110, CURSOR_R2 = CURSOR_R * CURSOR_R;
+    const FONT_DESKTOP = 20;
+    const FONT_MOBILE = 13;
+    const MOBILE_LETTER_TIGHT = 0.68;
+    const MOBILE_SLOT_W_SCALE = 0.72;
+    const MOBILE_WORD_SPREAD = 0.58;
+    const LINE_H = 32;
+
+    function currentFont() {
+      const px = useStackedJOMP() ? FONT_MOBILE : FONT_DESKTOP;
+      return `${px}px system-ui, sans-serif`;
+    }
+    const BOUND_PAD = 14;
+    const JOMP_LETTERS = 'JOMP';
+    const WORD_SLOT_W = 54;
+    const WORD_SLOT_H = 38;
+    const LETTER_GAP = 32;
+    const LETTER_GRIDS = {
+      J: [
+        '  ###### ',
+        '    ##   ',
+        '    ##   ',
+        '    ##   ',
+        '    ##   ',
+        '#   ##   ',
+        '##  ##   ',
+        ' ####    ',
+      ],
+      O: [
+        '  ####  ',
+        ' ##  ## ',
+        '##    ##',
+        '##    ##',
+        '##    ##',
+        '##    ##',
+        ' ##  ## ',
+        '  ####  ',
+      ],
+      M: [
+        '##    ##',
+        '###  ###',
+        '#### ####',
+        '## ### ##',
+        '##  #  ##',
+        '##     ##',
+        '##     ##',
+        '##     ##',
+      ],
+      P: [
+        '######  ',
+        '##   ## ',
+        '##   ## ',
+        '######  ',
+        '##      ',
+        '##      ',
+        '##      ',
+        '##      ',
+      ],
+    };
+
+
+    let W, H, boids = [], words = [], clauses = [], sentences = [], paragraphs = [];
+    let mouse = { x: -9999, y: -9999 };
+
+    function shuffle(arr) {
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      return arr;
+    }
+
+    function parseSentences(text) {
+      return (text.match(/[^.!?]+[.!?]?/g) || []).map(s => s.trim()).filter(Boolean);
+    }
+
+    function parseClauses(sentence) {
+      return sentence.split(/\s*[,;:]\s*/).map(s => s.trim()).filter(Boolean);
+    }
+
+    function parseWords(clause) {
+      return clause.split(/\s+/).filter(Boolean);
+    }
+
+    function parseHierarchy() {
+      paragraphs = [];
+      clauses = [];
+      sentences = [];
+      words = [];
+      let sid = 0, cid = 0, wid = 0;
+
+      for (let pi = 0; pi < LOREM.length; pi++) {
+        const para = { id: pi, sentences: [], tx: 0, ty: 0, ratio: 0, formed: false };
+        paragraphs.push(para);
+        const sents = parseSentences(LOREM[pi]);
+
+        for (let si = 0; si < sents.length; si++) {
+          const sent = { id: sid++, clauses: [], paragraph: para, tx: 0, ty: 0, ratio: 0, formed: false, next: null };
+          sentences.push(sent);
+          para.sentences.push(sent);
+          if (si > 0) para.sentences[si - 1].next = sent;
+
+          const cls = parseClauses(sents[si]);
+          for (let ci = 0; ci < cls.length; ci++) {
+            const clause = { id: cid++, words: [], sentence: sent, tx: 0, ty: 0, ratio: 0, formed: false, next: null, gapNext: 0 };
+            clauses.push(clause);
+            sent.clauses.push(clause);
+            if (ci > 0) sent.clauses[ci - 1].next = clause;
+
+            const wds = parseWords(cls[ci]);
+            for (let wi = 0; wi < wds.length; wi++) {
+              const word = {
+                id: wid++, text: wds[wi], letters: [], clause,
+                tx: 0, ty: 0, cx: 0, cy: 0, ratio: 0, formed: false,
+                next: null, gapNext: 0, prev: null,
+              };
+              words.push(word);
+              clause.words.push(word);
+              if (wi > 0) clause.words[wi - 1].next = word;
+            }
+          }
+        }
+      }
+    }
+
+    function letterSlots(grid) {
+      const slots = [];
+      for (let r = 0; r < grid.length; r++) {
+        for (let c = 0; c < grid[r].length; c++) {
+          if (grid[r][c] === '#') slots.push({ c, r });
+        }
+      }
+      return slots;
+    }
+
+    function wordSlotAt(slots, wi, wordCount) {
+      if (!slots.length) return { c: 0, r: 0 };
+      const idx = Math.min(slots.length - 1, Math.floor((wi + 0.5) * slots.length / wordCount));
+      return slots[idx];
+    }
+
+    function splitWordsForJOMP() {
+      const groups = [[], [], [], []];
+      const n = words.length;
+      const base = Math.floor(n / 4);
+      const extra = n % 4;
+      let idx = 0;
+      for (let i = 0; i < 4; i++) {
+        const count = base + (i < extra ? 1 : 0);
+        for (let j = 0; j < count; j++) groups[i].push(words[idx++]);
+      }
+      return groups;
+    }
+
+    function layoutWordAt(word, anchorX, anchorY) {
+      const text = word.text;
+      const tight = useStackedJOMP() ? MOBILE_LETTER_TIGHT : 1;
+      const widths = [];
+      for (let i = 0; i < text.length; i++) widths.push(ctx.measureText(text[i]).width);
+
+      let span = widths[0];
+      for (let i = 1; i < widths.length; i++) span += (widths[i - 1] + widths[i]) * 0.5 * tight;
+      let x = anchorX - span * 0.5 + widths[0] * 0.5;
+
+      for (let ci = 0; ci < text.length; ci++) {
+        const ch = text[ci];
+        const cw = widths[ci];
+        const b = {
+          ch, hx: x, hy: anchorY, x, y: anchorY,
+          vx: 0, vy: 0, prev: null, next: null, present: false,
+        };
+        word.letters.push(b);
+        b.word = word;
+        boids.push(b);
+        if (ci < text.length - 1) x += (cw + widths[ci + 1]) * 0.5 * tight;
+      }
+
+      for (let j = 1; j < word.letters.length; j++) {
+        word.letters[j].prev = word.letters[j - 1];
+        word.letters[j - 1].next = word.letters[j];
+      }
+      const first = word.letters[0];
+      for (let j = 0; j < word.letters.length; j++) {
+        word.letters[j].offX = word.letters[j].hx - first.hx;
+      }
+    }
+
+    function useStackedJOMP() {
+      return Math.min(W, H) <= 768;
+    }
+
+    function letterR2() {
+      const r = useStackedJOMP() ? 20 : 42;
+      return r * r;
+    }
+
+    function sameWordS2() {
+      const r = useStackedJOMP() ? 16 : 30;
+      return r * r;
+    }
+
+    function wordS2() {
+      const r = useStackedJOMP() ? 34 : 52;
+      return r * r;
+    }
+
+    function layoutAll() {
+      ctx.font = currentFont();
+      const groups = splitWordsForJOMP();
+      const stacked = useStackedJOMP();
+      const letterLayouts = [];
+
+      for (let li = 0; li < 4; li++) {
+        const key = JOMP_LETTERS[li];
+        const grid = LETTER_GRIDS[key];
+        const cols = Math.max(...grid.map(row => row.length));
+        const rows = grid.length;
+        letterLayouts.push({
+          key, grid, cols, rows,
+          w: cols * WORD_SLOT_W,
+          h: rows * WORD_SLOT_H,
+          words: groups[li],
+        });
+      }
+
+      const padX = BOUND_PAD * 2 + 10;
+      const padY = BOUND_PAD * 2 + 6;
+      const availW = W - padX;
+      const availH = H - padY;
+      const totalRows = letterLayouts.reduce((s, l) => s + l.rows, 0);
+      const maxCols = Math.max(...letterLayouts.map(l => l.cols));
+      let slotW, slotH, gap;
+
+      if (stacked) {
+        gap = 4;
+        slotH = (availH - gap * 3) / totalRows;
+        slotW = (availW / maxCols) * MOBILE_SLOT_W_SCALE;
+        const maxAspect = 1.15;
+        if (slotW > slotH * maxAspect) slotW = slotH * maxAspect;
+      } else {
+        const blockW = letterLayouts.reduce((s, l) => s + l.w, 0) + LETTER_GAP * 3;
+        const blockH = Math.max(...letterLayouts.map(l => l.h));
+        const scale = Math.min((availW / blockW), (availH / blockH));
+        slotW = WORD_SLOT_W * scale;
+        slotH = WORD_SLOT_H * scale;
+        gap = LETTER_GAP * scale;
+      }
+
+      const blockW = stacked
+        ? maxCols * slotW
+        : letterLayouts.reduce((s, l) => s + l.cols * slotW, 0) + gap * 3;
+      const blockH = stacked
+        ? totalRows * slotH + gap * 3
+        : Math.max(...letterLayouts.map(l => l.rows * slotH));
+
+      const rowStride = slotH;
+      let originX = (W - blockW) * 0.5;
+      let originY = (H - blockH) * 0.5 + rowStride * 0.5;
+
+      for (let li = 0; li < 4; li++) {
+        const layout = letterLayouts[li];
+        const letterW = layout.cols * slotW;
+        const letterH = layout.rows * rowStride;
+        const slots = letterSlots(layout.grid);
+        const baseX = stacked ? (W - letterW) * 0.5 : originX;
+        const baseY = originY;
+        const nWords = layout.words.length;
+
+        for (let wi = 0; wi < nWords; wi++) {
+          const word = layout.words[wi];
+          word.jompLetter = layout.key;
+          word.jompIndex = wi;
+          const slot = wordSlotAt(slots, wi, nWords);
+          const slotX = slot.c * slotW + slotW * 0.5;
+          const slotY = slot.r * rowStride + rowStride * 0.5;
+          let anchorX = baseX + slotX;
+          let anchorY = baseY + slotY;
+          if (stacked) {
+            const spread = MOBILE_WORD_SPREAD;
+            anchorX = baseX + letterW * 0.5 + (slotX - letterW * 0.5) * spread;
+            anchorY = baseY + letterH * 0.5 + (slotY - letterH * 0.5) * spread;
+          }
+          layoutWordAt(word, anchorX, anchorY);
+        }
+
+        if (stacked) originY += letterH + gap;
+        else originX += letterW + gap;
+      }
+
+      computeTargets();
+    }
+
+    function computeTargets() {
+      for (let i = 0; i < words.length; i++) {
+        const w = words[i];
+        let sx = 0, sy = 0;
+        for (let j = 0; j < w.letters.length; j++) {
+          sx += w.letters[j].hx;
+          sy += w.letters[j].hy;
+        }
+        w.tx = sx / w.letters.length;
+        w.ty = sy / w.letters.length;
+      }
+
+      for (let i = 0; i < words.length - 1; i++) {
+        const a = words[i], b = words[i + 1];
+        a.next = b;
+        b.prev = a;
+        const last = a.letters[a.letters.length - 1];
+        a.gapNext = b.letters[0].hx - last.hx;
+      }
+
+      for (let i = 0; i < clauses.length; i++) {
+        const c = clauses[i];
+        let sx = 0, sy = 0;
+        for (let j = 0; j < c.words.length; j++) {
+          sx += c.words[j].tx;
+          sy += c.words[j].ty;
+        }
+        c.tx = sx / c.words.length;
+        c.ty = sy / c.words.length;
+        if (c.next) c.gapNext = c.next.tx - c.tx;
+      }
+
+      for (let i = 0; i < sentences.length; i++) {
+        const s = sentences[i];
+        let sx = 0, sy = 0;
+        for (let j = 0; j < s.clauses.length; j++) {
+          sx += s.clauses[j].tx;
+          sy += s.clauses[j].ty;
+        }
+        s.tx = sx / s.clauses.length;
+        s.ty = sy / s.clauses.length;
+      }
+
+      for (let i = 0; i < paragraphs.length; i++) {
+        const p = paragraphs[i];
+        let sx = 0, sy = 0;
+        for (let j = 0; j < p.sentences.length; j++) {
+          sx += p.sentences[j].tx;
+          sy += p.sentences[j].ty;
+        }
+        p.tx = sx / p.sentences.length;
+        p.ty = sy / p.sentences.length;
+      }
+    }
+
+    function buildScene() {
+      boids = [];
+      parseHierarchy();
+      layoutAll();
+
+      const margin = BOUND_PAD;
+      const spots = boids.map(() => ({
+        x: margin + Math.random() * (W - margin * 2),
+        y: margin + Math.random() * (H - margin * 2),
+      }));
+      shuffle(spots);
+      for (let i = 0; i < boids.length; i++) {
+        boids[i].x = spots[i].x;
+        boids[i].y = spots[i].y;
+      }
+    }
+
+    function resize() {
+      W = innerWidth;
+      H = innerHeight;
+      canvas.width = W;
+      canvas.height = H;
+      buildScene();
+    }
+
+    function letterPresent(b) {
+      const w = b.word;
+      const dx = b.x - w.cx, dy = b.y - w.cy;
+      const r2 = letterR2();
+      if (dx * dx + dy * dy < r2) return true;
+      if (b.prev) {
+        const gap = b.hx - b.prev.hx;
+        const ex = b.prev.x + gap, ey = b.prev.y;
+        if ((b.x - ex) ** 2 + (b.y - ey) ** 2 < r2) return true;
+      }
+      if (b.next) {
+        const gap = b.next.hx - b.hx;
+        const ex = b.next.x - gap, ey = b.next.y;
+        if ((b.x - ex) ** 2 + (b.y - ey) ** 2 < r2) return true;
+      }
+      return false;
+    }
+
+    function updateFormation() {
+      for (let i = 0; i < words.length; i++) {
+        const w = words[i];
+        const wl = w.letters;
+        let sx = 0, sy = 0, present = 0;
+        for (let j = 0; j < wl.length; j++) {
+          sx += wl[j].x;
+          sy += wl[j].y;
+          wl[j].present = letterPresent(wl[j]);
+          if (wl[j].present) present++;
+        }
+        w.cx = sx / wl.length;
+        w.cy = sy / wl.length;
+        w.ratio = present / wl.length;
+        w.formed = w.ratio >= THRESH;
+      }
+
+      for (let i = 0; i < clauses.length; i++) {
+        const c = clauses[i];
+        let sx = 0, sy = 0, present = 0;
+        for (let j = 0; j < c.words.length; j++) {
+          const w = c.words[j];
+          sx += w.formed ? w.cx : w.tx;
+          sy += w.formed ? w.cy : w.ty;
+          if (w.formed) {
+            const dx = w.cx - c.tx, dy = w.cy - c.ty;
+            if (dx * dx + dy * dy < CLAUSE_R2 || c.words.length === 1) present++;
+          }
+        }
+        c.cx = sx / c.words.length;
+        c.cy = sy / c.words.length;
+        c.ratio = present / c.words.length;
+        c.formed = c.ratio >= THRESH;
+      }
+
+      for (let i = 0; i < sentences.length; i++) {
+        const s = sentences[i];
+        let present = 0;
+        for (let j = 0; j < s.clauses.length; j++) {
+          const c = s.clauses[j];
+          if (c.formed) {
+            const dx = c.cx - s.tx, dy = c.cy - s.ty;
+            if (dx * dx + dy * dy < CLAUSE_R2 * 2 || s.clauses.length === 1) present++;
+          }
+        }
+        s.ratio = present / s.clauses.length;
+        s.formed = s.ratio >= THRESH;
+        let ssx = 0, ssy = 0;
+        for (let j = 0; j < s.clauses.length; j++) {
+          ssx += s.clauses[j].cx;
+          ssy += s.clauses[j].cy;
+        }
+        s.cx = ssx / s.clauses.length;
+        s.cy = ssy / s.clauses.length;
+      }
+
+      for (let i = 0; i < paragraphs.length; i++) {
+        const p = paragraphs[i];
+        let present = 0;
+        for (let j = 0; j < p.sentences.length; j++) {
+          if (p.sentences[j].formed) present++;
+        }
+        p.ratio = present / p.sentences.length;
+        p.formed = p.ratio >= THRESH;
+        let psx = 0, psy = 0;
+        for (let j = 0; j < p.sentences.length; j++) {
+          psx += p.sentences[j].cx;
+          psy += p.sentences[j].cy;
+        }
+        p.cx = psx / p.sentences.length;
+        p.cy = psy / p.sentences.length;
+      }
+    }
+
+    function addSeek(fx, fy, tx, ty, x, y, str) {
+      return [fx + (tx - x) * str, fy + (ty - y) * str];
+    }
+
+    function settleFactor(b) {
+      const w = b.word, c = w.clause, s = c.sentence, p = s.paragraph;
+      const homeDist = Math.hypot(b.hx - b.x, b.hy - b.y);
+      let f = Math.max(0, 1 - homeDist / 36) * 0.45;
+      f += w.ratio * 0.2;
+      if (w.formed) f += 0.15;
+      if (c.formed) f += 0.08;
+      if (s.formed) f += 0.06;
+      if (p.formed) f += 0.06;
+      return Math.min(1, f);
+    }
+
+    function softSpring(delta, strength, settle) {
+      const scale = Math.min(1, Math.abs(delta) / 12);
+      return delta * strength * scale * (1 - settle * 0.55);
+    }
+
+    function applyCompoundHome(b, fx, fy, settle) {
+      const w = b.word;
+      const c = w.clause;
+      const s = c.sentence;
+      const p = s.paragraph;
+      const cent = 1 - settle * 0.92;
+
+      [fx, fy] = addSeek(fx, fy, b.hx, b.hy, b.x, b.y, 0.004 * (1 - settle * 0.35));
+      fx += softSpring(w.tx - w.cx, 0.003, settle) * cent;
+      fy += softSpring(w.ty - w.cy, 0.003, settle) * cent;
+      fx += softSpring(c.tx - c.cx, 0.0022, settle) * cent;
+      fy += softSpring(c.ty - c.cy, 0.0022, settle) * cent;
+      fx += softSpring(s.tx - s.cx, 0.0016, settle) * cent;
+      fy += softSpring(s.ty - s.cy, 0.0016, settle) * cent;
+      fx += softSpring(p.tx - p.cx, 0.0012, settle) * cent;
+      fy += softSpring(p.ty - p.cy, 0.0012, settle) * cent;
+      return [fx, fy];
+    }
+
+    function wordHorizontalBias(w) {
+      const c = w.clause, s = c.sentence, p = s.paragraph;
+      let bias = 0.12 + w.ratio * 0.3;
+      if (w.formed) bias += 0.22;
+      bias += c.ratio * 0.1;
+      if (c.formed) bias += 0.14;
+      bias += s.ratio * 0.07;
+      if (s.formed) bias += 0.1;
+      bias += p.ratio * 0.05;
+      if (p.formed) bias += 0.08;
+      return Math.min(1, bias);
+    }
+
+    function applyLetterLayout(b, fx, fy, settle) {
+      const w = b.word;
+      const bias = wordHorizontalBias(w);
+      const hMul = (0.4 + bias * 1.6) * (1 - settle * 0.5);
+      const vMul = Math.max(0.45, 1 - bias * 0.55);
+      const useHome = settle > 0.35 || bias > 0.6;
+
+      if (b.prev) {
+        const gap = b.hx - b.prev.hx;
+        const px = useHome ? b.prev.hx + gap : b.prev.x + gap;
+        const py = useHome ? b.prev.hy : b.prev.y;
+        fx += softSpring(px - b.x, 0.008 * hMul, settle);
+        fy += softSpring(py - b.y, 0.002 * vMul, settle);
+      }
+      if (b.next) {
+        const gap = b.next.hx - b.hx;
+        const nx = useHome ? b.next.hx - gap : b.next.x - gap;
+        const ny = useHome ? b.next.hy : b.next.y;
+        fx += softSpring(nx - b.x, 0.008 * hMul, settle);
+        fy += softSpring(ny - b.y, 0.002 * vMul, settle);
+      }
+
+      fx += softSpring(b.hx - b.x, 0.003 + bias * 0.009, settle);
+      fy += softSpring(b.hy - b.y, 0.003 + bias * 0.006, settle);
+
+      return [fx, fy];
+    }
+
+    function applyWordOrder(b, fx, fy, settle) {
+      const damp = 1 - settle * 0.85;
+      if (damp < 0.08) return [fx, fy];
+      const pairs = [];
+      if (b.word.next) pairs.push([b.word, b.word.next]);
+      if (b.word.prev) pairs.push([b.word.prev, b.word]);
+
+      for (let i = 0; i < pairs.length; i++) {
+        const left = pairs[i][0], right = pairs[i][1];
+        if (b.word !== left && b.word !== right) continue;
+
+        const midY = (left.cy + right.cy) * 0.5;
+        const prox = Math.max(0, 1 - Math.abs(b.y - midY) / 70);
+        if (!prox) continue;
+
+        const homeSep = right.tx - left.tx;
+        if (homeSep <= 0) continue;
+
+        const curSep = right.cx - left.cx;
+        const cross = left.cx - right.cx;
+
+        const gapErr = homeSep - curSep;
+        if (b.word === left) fx += gapErr * 0.0014 * prox * damp;
+        else fx -= gapErr * 0.0014 * prox * damp;
+
+        const idealLeft = right.cx - homeSep;
+        if (b.word === left) {
+          fx += (idealLeft - left.cx) * 0.002 * prox * damp;
+        }
+
+        if (cross > -8) {
+          const field = cross + 8;
+          if (b.word === left) fx -= field * 0.028 * prox * damp;
+          else fx += field * 0.014 * prox * damp;
+        }
+      }
+
+      return [fx, fy];
+    }
+
+    function applyWordGap(b, w, fx) {
+      const nw = w.next;
+      if (!nw || !w.gapNext) return fx;
+      const last = w.letters[w.letters.length - 1];
+      const nf = nw.letters[0];
+      const err = w.gapNext - (nf.x - last.x);
+      const gStr = 0.002 * (w.formed ? 1 : 0.4);
+      fx += err * gStr;
+      if (b === last) fx -= err * gStr * 0.4;
+      if (b === nf) fx += err * gStr * 0.4;
+      return fx;
+    }
+
+    function applyBounds(fx, fy, x, y) {
+      const zone = 28;
+      if (x < zone) fx += (zone - x) * 0.06;
+      else if (x > W - zone) fx -= (x - (W - zone)) * 0.06;
+      if (y < zone) fy += (zone - y) * 0.06;
+      else if (y > H - zone) fy -= (y - (H - zone)) * 0.06;
+      return [fx, fy];
+    }
+
+    function clampBoid(b) {
+      if (b.x < BOUND_PAD) { b.x = BOUND_PAD; if (b.vx < 0) b.vx *= -0.4; }
+      else if (b.x > W - BOUND_PAD) { b.x = W - BOUND_PAD; if (b.vx > 0) b.vx *= -0.4; }
+      if (b.y < BOUND_PAD) { b.y = BOUND_PAD; if (b.vy < 0) b.vy *= -0.4; }
+      else if (b.y > H - BOUND_PAD) { b.y = H - BOUND_PAD; if (b.vy > 0) b.vy *= -0.4; }
+    }
+
+    function update() {
+      updateFormation();
+
+      for (let i = 0; i < boids.length; i++) {
+        const b = boids[i];
+        const w = b.word;
+        const c = w.clause;
+        const s = c.sentence;
+        const p = s.paragraph;
+        const settle = settleFactor(b);
+        const flockDamp = 1 - settle * 0.75;
+        let fx = 0, fy = 0;
+
+        [fx, fy] = applyCompoundHome(b, fx, fy, settle);
+        [fx, fy] = applyLetterLayout(b, fx, fy, settle);
+        [fx, fy] = applyWordOrder(b, fx, fy, settle);
+
+        if (!b.present) {
+          [fx, fy] = addSeek(fx, fy, w.cx, w.cy, b.x, b.y, 0.004 * flockDamp);
+          for (let j = 0; j < w.letters.length; j++) {
+            const o = w.letters[j];
+            if (o === b || !o.present) continue;
+            [fx, fy] = addSeek(fx, fy, o.x, o.y, b.x, b.y, 0.002 * flockDamp);
+          }
+        } else if (!w.formed) {
+          [fx, fy] = addSeek(fx, fy, w.tx, w.ty, b.x, b.y, 0.0015 * flockDamp);
+          for (let j = 0; j < w.letters.length; j++) {
+            const o = w.letters[j];
+            if (o === b || o.present) continue;
+            [fx, fy] = addSeek(fx, fy, o.hx, o.hy, b.x, b.y, 0.001 * flockDamp);
+          }
+        } else if (!c.formed) {
+          fx = applyWordGap(b, w, fx);
+          if (w.next) [fx, fy] = addSeek(fx, fy, w.next.tx, w.next.ty, b.x, b.y, 0.0012 * flockDamp);
+          [fx, fy] = addSeek(fx, fy, c.tx, c.ty, b.x, b.y, 0.0008 * flockDamp);
+        } else if (!s.formed) {
+          if (c.next) [fx, fy] = addSeek(fx, fy, c.next.tx, c.next.ty, b.x, b.y, 0.001 * flockDamp);
+          [fx, fy] = addSeek(fx, fy, s.tx, s.ty, b.x, b.y, 0.0007 * flockDamp);
+        } else if (!p.formed) {
+          if (s.next) [fx, fy] = addSeek(fx, fy, s.next.tx, s.next.ty, b.x, b.y, 0.0009 * flockDamp);
+          [fx, fy] = addSeek(fx, fy, p.tx, p.ty, b.x, b.y, 0.0006 * flockDamp);
+        }
+
+        for (let j = 0; j < boids.length; j++) {
+          const o = boids[j];
+          if (o === b) continue;
+          const dx = b.x - o.x, dy = b.y - o.y;
+          const d2 = dx * dx + dy * dy;
+          const sameWord = o.word === w;
+          const limit = sameWord ? sameWordS2() : wordS2();
+          if (d2 > limit || d2 < 1) continue;
+          const rep = (limit - d2) / d2 * (sameWord ? 0.018 : 0.02) * (sameWord ? 1 - settle * 0.6 : 1 - settle * 0.3);
+          fx += dx * rep;
+          fy += dy * rep * (sameWord ? 1 : 0.7);
+        }
+
+        const mx = mouse.x, my = mouse.y;
+        if (mx > -1000) {
+          const dx = b.x - mx, dy = b.y - my;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < CURSOR_R2 && d2 > 1) {
+            const d = Math.sqrt(d2);
+            const t = 1 - d / CURSOR_R;
+            const push = t * t * 0.4;
+            fx += (dx / d) * push;
+            fy += (dy / d) * push;
+            fx += (-dy / d) * t * 0.12;
+            fy += (dx / d) * t * 0.12;
+          }
+        }
+
+        [fx, fy] = applyBounds(fx, fy, b.x, b.y);
+
+        const friction = 0.9 - settle * 0.26;
+        b.vx = (b.vx + fx) * friction;
+        b.vy = (b.vy + fy) * friction;
+
+        const sp2 = b.vx * b.vx + b.vy * b.vy;
+        const nearCursor = mx > -1000 && (b.x - mx) ** 2 + (b.y - my) ** 2 < CURSOR_R2;
+        let maxSpeed = nearCursor ? 5 : 3.5;
+        maxSpeed *= 1 - settle * 0.55;
+        if (sp2 > maxSpeed * maxSpeed) {
+          const sc = maxSpeed / Math.sqrt(sp2);
+          b.vx *= sc;
+          b.vy *= sc;
+        }
+
+        b.x += b.vx;
+        b.y += b.vy;
+
+        const homeErr = Math.hypot(b.hx - b.x, b.hy - b.y);
+        if (settle > 0.8 && homeErr < 2.5) {
+          b.x += (b.hx - b.x) * 0.25;
+          b.y += (b.hy - b.y) * 0.25;
+          b.vx *= 0.4;
+          b.vy *= 0.4;
+        }
+        if (settle > 0.9 && b.vx * b.vx + b.vy * b.vy < 0.12) {
+          b.vx = 0;
+          b.vy = 0;
+        }
+
+        clampBoid(b);
+      }
+    }
+
+    function render() {
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#000';
+      ctx.font = currentFont();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i < boids.length; i++) {
+        ctx.fillText(boids[i].ch, boids[i].x, boids[i].y);
+      }
+    }
+
+    function loop() {
+      update();
+      render();
+      requestAnimationFrame(loop);
+    }
+
+    function setPointer(x, y) {
+      mouse.x = x;
+      mouse.y = y;
+    }
+
+    function clearPointer() {
+      mouse.x = -9999;
+      mouse.y = -9999;
+    }
+
+    addEventListener('resize', resize);
+    addEventListener('mousemove', e => setPointer(e.clientX, e.clientY));
+    addEventListener('mouseleave', clearPointer);
+    canvas.addEventListener('touchstart', e => {
+      const t = e.touches[0];
+      if (t) setPointer(t.clientX, t.clientY);
+    }, { passive: true });
+    canvas.addEventListener('touchmove', e => {
+      const t = e.touches[0];
+      if (t) setPointer(t.clientX, t.clientY);
+    }, { passive: true });
+    canvas.addEventListener('touchend', e => {
+      if (e.touches.length) {
+        const t = e.touches[0];
+        setPointer(t.clientX, t.clientY);
+      } else clearPointer();
+    });
+    canvas.addEventListener('touchcancel', clearPointer);
+    resize();
+    loop();
+  </script>
+</body>
+</html>

@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Letter Boids</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Poppins:wght@400;600&family=EB+Garamond:wght@400;600&display=swap">
+  <style>
+    @font-face {
+      font-family: 'Geist';
+      src: url('https://cdn.jsdelivr.net/npm/geist@1.3.1/dist/fonts/geist-sans/Geist-Regular.woff2') format('woff2');
+      font-weight: 400;
+      font-style: normal;
+    }
+    @font-face {
+      font-family: 'Geist';
+      src: url('https://cdn.jsdelivr.net/npm/geist@1.3.1/dist/fonts/geist-sans/Geist-Bold.woff2') format('woff2');
+      font-weight: 700;
+      font-style: normal;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #fff; }
+    canvas { display: block; width: 100%; height: 100%; }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <script>
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+
+    const LOREM = [
+      'Hello, my name is Jasmin Omanovic and these are my ideas. What about me? What am I doing here? Where did I come from? Where am I going? Yes, yes and yes. Ummm yes. I know.',
+    ];
+
+    const S2 = 28 * 28;
+    const WORD_S2 = 55 * 55;
+    const CURSOR = {
+      radius: 155,
+      push: 0.95,
+      swirl: 0.32,
+      maxSpeed: 8,
+    };
+    const CURSOR_R = CURSOR.radius;
+    const CURSOR_R2 = CURSOR_R * CURSOR_R;
+    const WORD_FONT_POOL = [
+      { family: 'Geist, system-ui, sans-serif' },
+      { family: 'Inter, system-ui, sans-serif' },
+      { family: 'Poppins, system-ui, sans-serif' },
+      { family: 'Garamond, "EB Garamond", Georgia, serif' },
+      { family: '"Times New Roman", Times, serif' },
+      { family: 'Georgia, serif' },
+      { family: 'Helvetica, Arial, sans-serif' },
+    ];
+    const BOLD_LETTERS = new Set(['J', 'O', 'M', 'P']);
+    const ACCENT_WEIGHT = 800;
+    const BASE_WEIGHT = 100;
+    let wordFontOrder = [];
+    let FONT_SIZE = 20;
+    let FONT = '400 20px Poppins, system-ui, sans-serif';
+    let LINE_H = 32;
+
+    function wordFont(wid) {
+      return wordFontOrder[wid % wordFontOrder.length];
+    }
+
+    function isBoldLetter(ch) {
+      return BOLD_LETTERS.has(ch);
+    }
+
+    function boldLetterIndex(wid, len) {
+      return len > 0 ? wid % len : 0;
+    }
+
+    function pickBoldIndex(text, wid) {
+      const jomp = [];
+      for (let j = 0; j < text.length; j++) {
+        if (isBoldLetter(text[j])) jomp.push(j);
+      }
+      if (jomp.length > 0) return jomp[wid % jomp.length];
+      return boldLetterIndex(wid, text.length);
+    }
+
+    function letterWeightAt(text, j, wid) {
+      const boldIdx = pickBoldIndex(text, wid);
+      return j === boldIdx ? ACCENT_WEIGHT : BASE_WEIGHT;
+    }
+
+    function assignWordBold(word, text) {
+      const boldIdx = pickBoldIndex(text, word.id);
+      word.boldLetter = word.letters[boldIdx];
+      word.boldWeight = ACCENT_WEIGHT;
+    }
+
+    function letterWeightForBoid(b) {
+      return b === b.word.boldLetter ? b.word.boldWeight : BASE_WEIGHT;
+    }
+
+    function letterFont(size, font, weight) {
+      return `${weight} ${size}px ${font.family}`;
+    }
+
+    function tokenizeLine(line, startWid) {
+      const tokens = [];
+      let wid = startWid;
+      let i = 0;
+      while (i < line.length) {
+        if (line[i] === ' ') {
+          tokens.push({ type: 'space', afterWid: wid - 1 });
+          i++;
+          continue;
+        }
+        let text = '';
+        while (i < line.length && line[i] !== ' ') text += line[i++];
+        tokens.push({ type: 'word', text, wid, font: wordFont(wid) });
+        wid++;
+      }
+      return { tokens, nextWid: wid };
+    }
+
+    function measureLineWidth(line, startWid) {
+      let width = 0;
+      const { tokens } = tokenizeLine(line, startWid);
+      for (const tok of tokens) {
+        if (tok.type === 'space') {
+          ctx.font = letterFont(FONT_SIZE, wordFont(tok.afterWid), BASE_WEIGHT);
+          width += ctx.measureText(' ').width;
+        } else {
+          for (let j = 0; j < tok.text.length; j++) {
+            const weight = letterWeightAt(tok.text, j, tok.wid);
+            ctx.font = letterFont(FONT_SIZE, tok.font, weight);
+            width += ctx.measureText(tok.text[j]).width;
+          }
+        }
+      }
+      return width;
+    }
+
+    const DEPTH = {
+      margin: 28,
+      chanceFar: 0.1,
+      chanceNear: 0.1,
+      farScale: 0.9,
+      nearScale: 1.1,
+    };
+
+    const INTRO = {
+      holdMs: 650,
+      disintegrateMs: 950,
+      burstMs: 750,
+      squareFrac: 0.22,
+      squareFracMobile: 0.36,
+      slotSpacing: 1.3,
+      slotSameWordSpacing: 0.5,
+      slotRowSpacing: 1,
+      slotLineSpacing: 1.45,
+      mobileBreakpoint: 768,
+      burstScale: 1.55,
+      burstSpeedMin: 3.5,
+      burstSpeedRange: 2,
+      burstMaxSpeed: 8,
+    };
+
+    let W, H, boids = [], words = [], mouse = { x: -9999, y: -9999 };
+    let introDone = false;
+    let squareReady = false;
+    let boidsStarted = false;
+    let phase = 'hold';
+    let phaseT0 = 0;
+    let cx = 0, cy = 0, squareHalf = 60;
+    let flockBlend = 0;
+
+    function shuffle(arr) {
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      return arr;
+    }
+
+    function isMobileViewport() {
+      return Math.min(W, H) < INTRO.mobileBreakpoint;
+    }
+
+    function updateTypography() {
+      const mobile = isMobileViewport();
+      FONT_SIZE = mobile ? 12 : 20;
+      FONT = letterFont(FONT_SIZE, { family: 'Poppins, system-ui, sans-serif' }, BASE_WEIGHT);
+      LINE_H = mobile ? 20 : 32;
+    }
+
+    function resize() {
+      W = innerWidth;
+      H = innerHeight;
+      canvas.width = W;
+      canvas.height = H;
+      updateTypography();
+      document.fonts.ready.then(buildScene);
+    }
+
+    function wrapText(text, maxW) {
+      ctx.font = FONT;
+      const parts = text.split(/\s+/);
+      const lines = [];
+      let line = '';
+      for (const w of parts) {
+        const test = line ? line + ' ' + w : w;
+        if (ctx.measureText(test).width > maxW && line) {
+          lines.push(line);
+          line = w;
+        } else line = test;
+      }
+      if (line) lines.push(line);
+      return lines;
+    }
+
+    function buildScene() {
+      wordFontOrder = shuffle([...WORD_FONT_POOL]);
+      const maxW = W * 0.62;
+      const lines = LOREM.flatMap(t => wrapText(t, maxW));
+      const blockH = lines.length * LINE_H;
+      let y = (H - blockH) / 2 + LINE_H * 0.75;
+
+      boids = [];
+      words = [];
+      ctx.font = FONT;
+
+      let wid = 0;
+      let lid = 0;
+      for (const line of lines) {
+        const lineStartWid = wid;
+        const { tokens, nextWid } = tokenizeLine(line, lineStartWid);
+        const lw = measureLineWidth(line, lineStartWid);
+        let x = (W - lw) / 2;
+
+        for (const tok of tokens) {
+          if (tok.type === 'space') {
+            ctx.font = letterFont(FONT_SIZE, wordFont(tok.afterWid), BASE_WEIGHT);
+            x += ctx.measureText(' ').width;
+            continue;
+          }
+
+          const word = {
+            id: tok.wid, letters: [], tx: 0, ty: 0, font: tok.font,
+            boldLetter: null, boldWeight: BASE_WEIGHT,
+          };
+
+          for (let j = 0; j < tok.text.length; j++) {
+            const ch = tok.text[j];
+            const weight = letterWeightAt(tok.text, j, tok.wid);
+            ctx.font = letterFont(FONT_SIZE, tok.font, weight);
+            const cw = ctx.measureText(ch).width;
+            const cx = x + cw * 0.5;
+            const b = {
+              ch, hx: cx, hy: y, x: cx, y, vx: 0, vy: 0,
+              wid: tok.wid, lid, font: tok.font, prev: null, next: null,
+            };
+            word.letters.push(b);
+            boids.push(b);
+            x += cw;
+          }
+
+          assignWordBold(word, tok.text);
+          words.push(word);
+        }
+
+        wid = nextWid;
+        y += LINE_H;
+        lid++;
+      }
+
+      for (const w of words) {
+        let sx = 0, sy = 0;
+        for (let i = 0; i < w.letters.length; i++) {
+          const b = w.letters[i];
+          sx += b.hx;
+          sy += b.hy;
+          if (i > 0) {
+            b.prev = w.letters[i - 1];
+            w.letters[i - 1].next = b;
+          }
+        }
+        w.tx = sx / w.letters.length;
+        w.ty = sy / w.letters.length;
+        w.next = words[w.id + 1] || null;
+        w.gapNext = 0;
+        const first = w.letters[0];
+        for (const b of w.letters) {
+          b.word = w;
+          b.offX = b.hx - first.hx;
+        }
+        if (w.next) {
+          const last = w.letters[w.letters.length - 1];
+          w.gapNext = w.next.letters[0].hx - last.hx;
+        }
+        w.wasOffScreen = false;
+        w.depthScale = 1;
+      }
+
+      if (introDone) scatterBoids();
+      else if (squareReady) layoutSquareSlots(true);
+      else initIntro();
+    }
+
+    function scatterBoids() {
+      const margin = 40;
+      const spots = boids.map(() => ({
+        x: margin + Math.random() * (W - margin * 2),
+        y: margin + Math.random() * (H - margin * 2),
+      }));
+      shuffle(spots);
+      for (let i = 0; i < boids.length; i++) {
+        const b = boids[i];
+        b.x = spots[i].x;
+        b.y = spots[i].y;
+        b.vx = 0;
+        b.vy = 0;
+        b.visible = true;
+      }
+    }
+
+    function introSquareFrac() {
+      return isMobileViewport() ? INTRO.squareFracMobile : INTRO.squareFrac;
+    }
+
+    function easeIn(t) {
+      return t * t;
+    }
+
+    function slotGapBetweenSlot(swidA, swidB) {
+      return swidA === swidB ? INTRO.slotSameWordSpacing : 1;
+    }
+
+    function slotRowGapBetween(prev, cur) {
+      if (cur.lid !== prev.lid) return INTRO.slotLineSpacing;
+      return INTRO.slotRowSpacing;
+    }
+
+    function layoutSquareSlots(snapToSlots) {
+      cx = W * 0.5;
+      cy = H * 0.5;
+      squareHalf = Math.min(W, H) * introSquareFrac() * 0.5;
+
+      const n = boids.length;
+      const cols = Math.ceil(Math.sqrt(n));
+      const span = squareHalf * 2 * INTRO.slotSpacing;
+
+      const unitX = new Float64Array(n);
+      const unitY = new Float64Array(n);
+      const slotWid = new Uint32Array(n);
+      let swid = 0;
+      let x = 0, y = 0, col = 0;
+      for (let i = 0; i < n; i++) {
+        if (i > 0) {
+          const prev = boids[i - 1];
+          const cur = boids[i];
+          if (cur.lid !== prev.lid) {
+            y += slotRowGapBetween(prev, cur);
+            x = 0;
+            col = 0;
+            swid++;
+          } else if (col >= cols) {
+            y += slotRowGapBetween(prev, cur);
+            x = 0;
+            col = 0;
+            swid++;
+          } else {
+            if (cur.wid !== prev.wid) swid++;
+            x += slotGapBetweenSlot(slotWid[i - 1], swid);
+          }
+        }
+        slotWid[i] = swid;
+        unitX[i] = x;
+        unitY[i] = y;
+        col++;
+      }
+
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (let i = 0; i < n; i++) {
+        minX = Math.min(minX, unitX[i]);
+        maxX = Math.max(maxX, unitX[i]);
+        minY = Math.min(minY, unitY[i]);
+        maxY = Math.max(maxY, unitY[i]);
+      }
+      const unitW = maxX - minX || 1;
+      const unitH = maxY - minY || 1;
+      let scaleX = span / unitW;
+      let scaleY = span / unitH;
+
+      let minUnitRowGap = Infinity;
+      const yLevels = [...new Set(unitY)].sort((a, b) => a - b);
+      for (let i = 1; i < yLevels.length; i++) {
+        minUnitRowGap = Math.min(minUnitRowGap, yLevels[i] - yLevels[i - 1]);
+      }
+      if (minUnitRowGap < Infinity && scaleY * minUnitRowGap < FONT_SIZE * 1.2) {
+        scaleY = (FONT_SIZE * 1.2) / minUnitRowGap;
+      }
+
+      const midX = (minX + maxX) * 0.5;
+      const midY = (minY + maxY) * 0.5;
+
+      for (let i = 0; i < n; i++) {
+        const b = boids[i];
+        const sx = cx + (unitX[i] - midX) * scaleX;
+        const sy = cy + (unitY[i] - midY) * scaleY;
+        b.slotX = sx;
+        b.slotY = sy;
+        let dx = sx - cx;
+        let dy = sy - cy;
+        let len = Math.hypot(dx, dy);
+        if (len < 3) {
+          dx = unitX[i] - midX;
+          dy = unitY[i] - midY;
+          len = Math.hypot(dx, dy) || 1;
+        }
+        b.burstUx = dx / len;
+        b.burstUy = dy / len;
+        b.burstTx = cx + (sx - cx) * INTRO.burstScale;
+        b.burstTy = cy + (sy - cy) * INTRO.burstScale;
+        if (snapToSlots) {
+          b.x = sx;
+          b.y = sy;
+          b.vx = 0;
+          b.vy = 0;
+        }
+      }
+    }
+
+    function initIntro() {
+      squareReady = false;
+      boidsStarted = false;
+      introDone = false;
+      phase = 'hold';
+      phaseT0 = performance.now();
+      flockBlend = 0;
+      canvas.style.cursor = 'default';
+
+      const n = boids.length;
+      const order = shuffle([...Array(n).keys()]);
+
+      layoutSquareSlots(false);
+      for (let i = 0; i < n; i++) {
+        const b = boids[i];
+        b.releaseAt = 0;
+        b.visible = false;
+        b.x = cx;
+        b.y = cy;
+        b.vx = 0;
+        b.vy = 0;
+      }
+      for (let rank = 0; rank < n; rank++) {
+        boids[order[rank]].releaseAt = n > 1 ? rank / (n - 1) : 0;
+      }
+    }
+
+    function freezeSquare() {
+      squareReady = true;
+      phase = 'squareReady';
+      canvas.style.cursor = 'pointer';
+      for (let i = 0; i < boids.length; i++) {
+        const b = boids[i];
+        b.visible = true;
+        b.x = b.slotX;
+        b.y = b.slotY;
+        b.vx = 0;
+        b.vy = 0;
+      }
+    }
+
+    function triggerBoids(now) {
+      if (!squareReady || boidsStarted) return;
+      boidsStarted = true;
+      canvas.style.cursor = 'default';
+      startBurst(now);
+    }
+
+    function burstVelocity(b) {
+      const speed = INTRO.burstSpeedMin + Math.random() * INTRO.burstSpeedRange;
+      return { vx: b.burstUx * speed, vy: b.burstUy * speed };
+    }
+
+    function startBurst(now) {
+      for (let i = 0; i < boids.length; i++) {
+        const b = boids[i];
+        if (!b.visible) {
+          b.visible = true;
+          b.x = b.slotX;
+          b.y = b.slotY;
+        }
+        const v = burstVelocity(b);
+        b.vx = v.vx;
+        b.vy = v.vy;
+      }
+      phase = 'burst';
+      phaseT0 = now;
+    }
+
+    function updateIntro(now) {
+      if (!boidsStarted) {
+        flockBlend = 0;
+        const elapsed = now - phaseT0;
+
+        if (phase === 'hold') {
+          if (elapsed >= INTRO.holdMs) {
+            phase = 'disintegrate';
+            phaseT0 = now;
+          }
+          return;
+        }
+
+        if (phase === 'disintegrate') {
+          const t = Math.min(1, elapsed / INTRO.disintegrateMs);
+          const jitter = squareHalf * 0.08 * (1 - t);
+          for (let i = 0; i < boids.length; i++) {
+            const b = boids[i];
+            if (b.visible) continue;
+            if (t < b.releaseAt) continue;
+            b.visible = true;
+            b.x = b.slotX + (Math.random() - 0.5) * jitter;
+            b.y = b.slotY + (Math.random() - 0.5) * jitter;
+          }
+          if (t >= 1) freezeSquare();
+          return;
+        }
+
+        return;
+      }
+
+      if (introDone) {
+        flockBlend = 1;
+        return;
+      }
+
+      const elapsed = now - phaseT0;
+
+      if (phase === 'burst') {
+        const t = Math.min(1, elapsed / INTRO.burstMs);
+        flockBlend = easeIn(t) * 0.45;
+        const burstPull = (1 - t) * 0.007;
+        for (let i = 0; i < boids.length; i++) {
+          const b = boids[i];
+          if (!b.visible) continue;
+          b.vx += (b.burstTx - b.x) * burstPull;
+          b.vy += (b.burstTy - b.y) * burstPull;
+        }
+        if (t >= 1) {
+          introDone = true;
+          flockBlend = 1;
+        }
+        return;
+      }
+
+      flockBlend = 1;
+    }
+
+    function letterOnScreen(b) {
+      return b.visible &&
+        b.x >= -DEPTH.margin && b.x <= W + DEPTH.margin &&
+        b.y >= -DEPTH.margin && b.y <= H + DEPTH.margin;
+    }
+
+    function wordOnScreen(word) {
+      for (let i = 0; i < word.letters.length; i++) {
+        if (letterOnScreen(word.letters[i])) return true;
+      }
+      return false;
+    }
+
+    function assignWordDepth(word) {
+      const r = Math.random();
+      if (r < DEPTH.chanceFar) word.depthScale = DEPTH.farScale;
+      else if (r < DEPTH.chanceFar + DEPTH.chanceNear) word.depthScale = DEPTH.nearScale;
+      else word.depthScale = 1;
+    }
+
+    function clearWordDepth(word) {
+      word.depthScale = 1;
+    }
+
+    function updateDepthEffects() {
+      if (!introDone) return;
+
+      for (let w = 0; w < words.length; w++) {
+        const word = words[w];
+        const on = wordOnScreen(word);
+        if (word.wasOffScreen && on) assignWordDepth(word);
+        else if (!word.wasOffScreen && !on) clearWordDepth(word);
+        word.wasOffScreen = !on;
+      }
+    }
+
+    function letterDepthScale(b) {
+      return b.word.depthScale ?? 1;
+    }
+
+    function updateWords() {
+      for (let w = 0; w < words.length; w++) {
+        const word = words[w];
+        const wl = word.letters;
+        let sx = 0, sy = 0, spread = 0;
+        for (let i = 0; i < wl.length; i++) {
+          sx += wl[i].x;
+          sy += wl[i].y;
+        }
+        word.cx = sx / wl.length;
+        word.cy = sy / wl.length;
+        for (let i = 0; i < wl.length; i++) {
+          const dx = wl[i].x - word.cx, dy = wl[i].y - word.cy;
+          spread += Math.hypot(dx, dy);
+        }
+        spread /= wl.length;
+        word.formed = Math.min(1, Math.max(0, 1.5 - spread / (wl.length * 10 + 24)));
+      }
+    }
+
+    function pinLettersToSquare() {
+      for (let i = 0; i < boids.length; i++) {
+        const b = boids[i];
+        if (!b.visible) continue;
+        b.x += (b.slotX - b.x) * 0.4;
+        b.y += (b.slotY - b.y) * 0.4;
+        b.vx = 0;
+        b.vy = 0;
+      }
+    }
+
+    function update(now) {
+      updateIntro(now);
+      if (!boidsStarted) {
+        if (phase === 'hold') return;
+        pinLettersToSquare();
+        return;
+      }
+
+      updateWords();
+      updateDepthEffects();
+
+      for (let i = 0; i < boids.length; i++) {
+        const b = boids[i];
+        if (!b.visible) continue;
+
+        const w = b.word;
+        const f = w.formed * flockBlend;
+        let fx = 0, fy = 0;
+
+        // 1. Word neighbours — horizontal chain with layout letter spacing
+        if (b.prev) {
+          const gap = b.hx - b.prev.hx;
+          fx += (b.prev.x + gap - b.x) * 0.007;
+          fy += (b.prev.y - b.y) * 0.003;
+        }
+        if (b.next) {
+          const gap = b.next.hx - b.hx;
+          fx += (b.next.x - gap - b.x) * 0.007;
+          fy += (b.next.y - b.y) * 0.003;
+        }
+
+        // 2. Horizontal flock shape — kicks in as the word forms
+        if (f > 0.08) {
+          const anchor = w.letters[0];
+          const hStr = 0.006 * f;
+          fx += (anchor.x + b.offX - b.x) * hStr;
+          fy += (anchor.y - b.y) * hStr * 1.4;
+        }
+
+        // 3. Same-word cohesion + alignment (weaker vertical pull)
+        const wl = w.letters;
+        let cohX = 0, cohY = 0, alignX = 0, alignY = 0;
+        for (let j = 0; j < wl.length; j++) {
+          const o = wl[j];
+          if (o === b) continue;
+          cohX += o.x - b.x;
+          cohY += o.y - b.y;
+          alignX += o.vx;
+          alignY += o.vy;
+        }
+        if (wl.length > 1) {
+          const n = wl.length - 1;
+          fx += (cohX / n) * 0.0005;
+          fy += (cohY / n) * 0.0002;
+          fx += (alignX / n) * 0.02;
+          fy += (alignY / n) * 0.02;
+        }
+
+        // 4. Next-word flock — maintain wider word gap from layout
+        const nw = w.next;
+        if (nw && w.gapNext > 0) {
+          const last = wl[wl.length - 1];
+          const nextFirst = nw.letters[0];
+          const have = nextFirst.x - last.x;
+          const gapErr = w.gapNext - have;
+          const gStr = 0.0025 * Math.max(f, nw.formed * 0.5);
+          fx += gapErr * gStr;
+          if (b === last) fx -= gapErr * gStr * 0.5;
+          if (b === nextFirst) fx += gapErr * gStr * 0.5;
+          fy += (nw.ty - b.y) * 0.0006 * f;
+        }
+
+        // 5. Home — steer toward original lorem layout position
+        const homeStr = 0.0012 * flockBlend;
+        fx += (b.hx - b.x) * homeStr;
+        fy += (b.hy - b.y) * homeStr;
+
+        // 6. Separation — tighter within overlap, wider between words
+        for (let j = 0; j < boids.length; j++) {
+          const o = boids[j];
+          if (o === b) continue;
+          const dx = b.x - o.x, dy = b.y - o.y;
+          const d2 = dx * dx + dy * dy;
+          const limit = o.wid === b.wid ? S2 : WORD_S2;
+          if (d2 > limit || d2 < 1) continue;
+          const strength = o.wid === b.wid ? 0.012 : 0.022;
+          const rep = (limit - d2) / d2 * strength;
+          fx += dx * rep;
+          fy += dy * rep * (o.wid === b.wid ? 1 : 0.4);
+        }
+
+        // 7. Cursor repulsion — stirs letters so flocks must re-form
+        const mx = mouse.x, my = mouse.y;
+        if (introDone && mx > -1000) {
+          const dx = b.x - mx, dy = b.y - my;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < CURSOR_R2 && d2 > 1) {
+            const d = Math.sqrt(d2);
+            const t = 1 - d / CURSOR_R;
+            const push = t * t * CURSOR.push;
+            fx += (dx / d) * push;
+            fy += (dy / d) * push;
+            fx += (-dy / d) * t * CURSOR.swirl;
+            fy += (dx / d) * t * CURSOR.swirl;
+          }
+        }
+
+        if (flockBlend < 1) {
+          fx *= flockBlend;
+          fy *= flockBlend;
+        }
+
+        const friction = !introDone && phase === 'burst' ? 0.94 : 0.9;
+        b.vx = (b.vx + fx) * friction;
+        b.vy = (b.vy + fy) * friction;
+
+        const sp2 = b.vx * b.vx + b.vy * b.vy;
+        let maxSpeed = mx > -1000 && (b.x - mx) ** 2 + (b.y - my) ** 2 < CURSOR_R2 ? CURSOR.maxSpeed : 3.5;
+        if (!introDone && phase === 'burst') maxSpeed = INTRO.burstMaxSpeed;
+        if (sp2 > maxSpeed * maxSpeed) {
+          const s = maxSpeed / Math.sqrt(sp2);
+          b.vx *= s;
+          b.vy *= s;
+        }
+
+        b.x += b.vx;
+        b.y += b.vy;
+      }
+    }
+
+    function render(now) {
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.fillStyle = '#000';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i < boids.length; i++) {
+        const b = boids[i];
+        if (!b.visible) continue;
+        const scale = letterDepthScale(b);
+        const size = FONT_SIZE * scale;
+        ctx.font = letterFont(size, b.font, letterWeightForBoid(b));
+        if (scale === 1) {
+          ctx.fillText(b.ch, b.x, b.y);
+        } else {
+          const alpha = scale < 1 ? 0.55 + scale * 0.35 : 1;
+          ctx.globalAlpha = alpha;
+          ctx.fillText(b.ch, b.x, b.y);
+          ctx.globalAlpha = 1;
+        }
+      }
+    }
+
+    function loop(now) {
+      update(now);
+      render(now);
+      requestAnimationFrame(loop);
+    }
+
+    function onPointerMove(x, y) {
+      mouse.x = x;
+      mouse.y = y;
+      if (squareReady && !boidsStarted) triggerBoids(performance.now());
+    }
+
+    addEventListener('resize', resize);
+    canvas.addEventListener('click', () => triggerBoids(performance.now()));
+    addEventListener('mousemove', e => onPointerMove(e.clientX, e.clientY));
+    addEventListener('mouseleave', () => { mouse.x = -9999; mouse.y = -9999; });
+    addEventListener('touchstart', e => {
+      const t = e.touches[0];
+      if (t) onPointerMove(t.clientX, t.clientY);
+    }, { passive: true });
+    addEventListener('touchmove', e => {
+      const t = e.touches[0];
+      if (t) onPointerMove(t.clientX, t.clientY);
+    }, { passive: true });
+    resize();
+    loop();
+  </script>
+</body>
+</html>

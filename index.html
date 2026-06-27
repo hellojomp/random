@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Parallel Lines Triangles</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #fff; }
+    canvas { display: block; width: 100%; height: 100%; cursor: default; touch-action: none; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <script>
+    // ── fixed layout constants ──────────────────────────────────────────────
+    const N = 12;            // parallel lines
+    const K = 80;            // distinct points per line
+    const LINE_GAP = 48;     // constant vertical spacing between adjacent lines (px)
+
+    const TIMING = {
+      lines: 600,
+      points: 500,
+      mergeStep: 60,
+      arrowSpeed: 280,       // px / second along path
+    };
+
+    const QUIZ_PAUSE_FRACTION = 0.2; // fraction of viewport width
+    const COLOR_ARROW = '#000';
+    const COLOR_HOVER = 'rgba(34, 197, 94, 0.45)';
+    const COLOR_SELECTED = '#16a34a';
+
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+
+    let scene = null;
+    let phase = 'arrows';    // 'arrows' | 'quiz' | 'race' | 'reveal'
+    let animStart = null;
+    let arrowStart = 0;
+    let raceResumeStart = 0;
+    let pendingRaceResume = false;
+    let hoveredLane = null;
+    let selectedLane = null;
+    let quizDist = 0;
+    let setupSkipRequested = false;
+    let animId = null;
+
+    // ── triangle merge animation (setup phase) ──────────────────────────────
+
+    function mergeGroupsAnimated(triangleCount) {
+      const steps = [];
+      const finalized = [];
+      let lastKey = '';
+      let t = 0;
+
+      function pushStep(activeEnd) {
+        const groups = finalized.map((g) => ({ ...g }));
+        groups.push({ start: t, end: activeEnd });
+        for (let i = activeEnd + 1; i < triangleCount; i++) {
+          groups.push({ start: i, end: i });
+        }
+        const key = groups.map((g) => `${g.start}-${g.end}`).join('|');
+        if (key !== lastKey) {
+          steps.push(groups);
+          lastKey = key;
+        }
+      }
+
+      while (t < triangleCount) {
+        let size = 1;
+        let end = t;
+        pushStep(end);
+        while (end < triangleCount - 1 && Math.random() < size / (size + 1)) {
+          size++;
+          end++;
+          pushStep(end);
+        }
+        finalized.push({ start: t, end: end });
+        t = end + 1;
+      }
+
+      return { groups: finalized, steps };
+    }
+
+    function groupsToTriangles(groups, yBase, yTop, baseXs) {
+      return groups.map(({ start, end }) => ({
+        yBase,
+        yTop,
+        xLeft: baseXs[start],
+        xRight: baseXs[end + 1],
+      }));
+    }
+
+    /** Angle between the bottom parallel line and the triangle hypotenuse. */
+    function hypotenuseAngle(tri, yBase, yTop) {
+      return Math.atan2(yBase - yTop, tri.xRight - tri.xLeft);
+    }
+
+    // ── arrow path: zig-zag between two parallel lines ──────────────────────
+
+    /**
+     * Build a path confined between yTop and yBase.
+     * Start at the left edge on the bottom line; at each step pick an angle
+     * in [hypotenuseAngle, π/2) so the ray hits the top line before the
+     * nearest triangle to the right; then drop to the same x on the bottom.
+     */
+    function buildArrowPath(yBase, yTop, triangles, width) {
+      const sorted = [...triangles].sort((a, b) => a.xLeft - b.xLeft);
+      const segments = [];
+      const dy = yBase - yTop;
+      let x = 0;
+
+      while (x < width - 1) {
+        const tri = sorted.find((t) => t.xRight > x + 0.5);
+        let alpha;
+        if (tri) {
+          alpha = hypotenuseAngle(tri, yBase, yTop);
+        } else {
+          alpha = Math.atan2(dy, width - x) * 0.5;
+        }
+
+        const theta = alpha + Math.random() * (Math.PI / 2 - alpha);
+        const dist = dy / Math.sin(theta);
+        const xTop = x + dist * Math.cos(theta);
+
+        segments.push({ x1: x, y1: yBase, x2: xTop, y2: yTop });
+        x = xTop;
+      }
+
+      return segments;
+    }
+
+    function pathLength(segments) {
+      return segments.reduce((sum, s) => sum + Math.hypot(s.x2 - s.x1, s.y2 - s.y1), 0);
+    }
+
+    /** Distance along path when the head first reaches targetX. */
+    function distWhenReachesX(segments, targetX) {
+      let dist = 0;
+      for (const s of segments) {
+        const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+        if (len === 0) continue;
+
+        const minX = Math.min(s.x1, s.x2);
+        const maxX = Math.max(s.x1, s.x2);
+        if (maxX >= targetX) {
+          if (minX >= targetX) return dist;
+          if (s.x2 !== s.x1) {
+            const t = (targetX - s.x1) / (s.x2 - s.x1);
+            if (t >= 0 && t <= 1) return dist + t * len;
+          }
+          return dist + len;
+        }
+        dist += len;
+      }
+      return dist;
+    }
+
+    function pointOnPath(segments, dist) {
+      let remaining = dist;
+      for (const s of segments) {
+        const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+        if (remaining <= len) {
+          const t = len > 0 ? remaining / len : 0;
+          return {
+            x: s.x1 + t * (s.x2 - s.x1),
+            y: s.y1 + t * (s.y2 - s.y1),
+            angle: Math.atan2(s.y2 - s.y1, s.x2 - s.x1),
+          };
+        }
+        remaining -= len;
+      }
+      const last = segments[segments.length - 1];
+      return {
+        x: last.x2,
+        y: last.y2,
+        angle: Math.atan2(last.y2 - last.y1, last.x2 - last.x1),
+      };
+    }
+
+    /** Largest path distance whose head x is still at or before maxX. */
+    function distCappedAtX(segments, dist, maxX) {
+      const plen = pathLength(segments);
+      const d = Math.min(Math.max(dist, 0), plen);
+      if (pointOnPath(segments, d).x <= maxX + 0.5) return d;
+
+      let lo = 0;
+      let hi = d;
+      for (let i = 0; i < 50; i++) {
+        const mid = (lo + hi) / 2;
+        if (pointOnPath(segments, mid).x > maxX) hi = mid;
+        else lo = mid;
+      }
+      return lo;
+    }
+
+    function distToReachPauseX(segments, pauseX) {
+      const plen = pathLength(segments);
+      if (pointOnPath(segments, plen).x < pauseX - 0.5) return plen;
+
+      let lo = 0;
+      let hi = plen;
+      for (let i = 0; i < 50; i++) {
+        const mid = (lo + hi) / 2;
+        if (pointOnPath(segments, mid).x < pauseX) lo = mid;
+        else hi = mid;
+      }
+      return hi;
+    }
+
+    function placeLabel(rank) {
+      if (rank % 10 === 1 && rank % 100 !== 11) return rank + 'st';
+      if (rank % 10 === 2 && rank % 100 !== 12) return rank + 'nd';
+      if (rank % 10 === 3 && rank % 100 !== 13) return rank + 'rd';
+      return rank + 'th';
+    }
+
+    function computePlacements(finishDistances) {
+      const order = finishDistances
+        .map((dist, lane) => ({ lane, dist }))
+        .sort((a, b) => a.dist - b.dist || a.lane - b.lane);
+      const placements = new Array(finishDistances.length);
+      order.forEach(({ lane }, rank) => {
+        placements[lane] = rank + 1;
+      });
+      return placements;
+    }
+
+    function trailPoints(segments, dist) {
+      const pts = [];
+      let remaining = dist;
+      for (const s of segments) {
+        const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+        if (remaining <= 0) break;
+        pts.push({ x: s.x1, y: s.y1 });
+        if (remaining <= len) {
+          const t = len > 0 ? remaining / len : 0;
+          pts.push({
+            x: s.x1 + t * (s.x2 - s.x1),
+            y: s.y1 + t * (s.y2 - s.y1),
+          });
+          return pts;
+        }
+        remaining -= len;
+        pts.push({ x: s.x2, y: s.y2 });
+      }
+      return pts;
+    }
+
+    // ── scene construction ──────────────────────────────────────────────────
+
+    function buildScene() {
+      const rect = canvas.getBoundingClientRect();
+      const vw = rect.width || window.innerWidth;
+      const vh = rect.height || window.innerHeight;
+
+      // central 50% vertical band; top & bottom 25% are margins
+      const marginTop = vh * 0.25;
+      const contentHeight = vh * 0.5;
+      const bandHeight = (N - 1) * LINE_GAP;
+      const bandTop = marginTop + (contentHeight - bandHeight) / 2;
+
+      const width = vw;
+      const pointSpacing = width / (K - 1);
+      const baseXs = Array.from({ length: K }, (_, i) => i * pointSpacing);
+      const ys = Array.from({ length: N }, (_, i) => bandTop + i * LINE_GAP);
+
+      const lines = ys.map((y) => ({ y, xs: baseXs }));
+      const rowAnims = [];
+      const finalTriangles = [];
+
+      // one shared merge sequence — every row advances in lockstep
+      const { groups, steps } = mergeGroupsAnimated(K - 1);
+
+      for (let i = 0; i < N - 1; i++) {
+        const yBase = ys[i + 1];
+        const yTop = ys[i];
+        const rowTriangles = groupsToTriangles(groups, yBase, yTop, baseXs);
+        rowAnims.push({ yBase, yTop, groups, steps, finalTriangles: rowTriangles });
+        finalTriangles.push(...rowTriangles);
+      }
+
+      const maxMergeSteps = Math.max(steps.length, 1);
+      const mergeStepMs = Math.max(30, Math.min(TIMING.mergeStep, 8000 / maxMergeSteps));
+
+      const arrowPaths = rowAnims.map((row) =>
+        buildArrowPath(row.yBase, row.yTop, row.finalTriangles, width)
+      );
+      const pathLengths = arrowPaths.map(pathLength);
+      const finishDistances = arrowPaths.map((segs) => distWhenReachesX(segs, width));
+      const maxArrowPathLength = Math.max(...finishDistances, 1);
+      const winnerLane = finishDistances.indexOf(Math.min(...finishDistances));
+      const pauseX = width * QUIZ_PAUSE_FRACTION;
+      const pauseDistances = arrowPaths.map((segs) => distToReachPauseX(segs, pauseX));
+      const minPauseDist = Math.min(...pauseDistances);
+      const maxPauseDist = Math.max(...pauseDistances);
+      const maxRaceDist = Math.max(
+        ...finishDistances.map((finish, i) => finish - pauseDistances[i]),
+        1
+      );
+      const placements = computePlacements(finishDistances);
+      const straightPaths = rowAnims.map((row) => [
+        { x1: 0, y1: row.yBase, x2: width, y2: row.yBase },
+      ]);
+
+      return {
+        width,
+        height: vh,
+        marginTop,
+        contentHeight,
+        lines,
+        baseXs,
+        rowAnims,
+        finalTriangles,
+        mergeSteps: maxMergeSteps,
+        mergeStepMs,
+        arrowPaths,
+        straightPaths,
+        pathLengths,
+        finishDistances,
+        maxArrowPathLength,
+        winnerLane,
+        pauseX,
+        pauseDistances,
+        minPauseDist,
+        maxPauseDist,
+        maxRaceDist,
+        placements,
+      };
+    }
+
+    function laneAtY(clientY, s) {
+      if (!s) return null;
+      for (let i = 0; i < s.rowAnims.length; i++) {
+        const { yTop, yBase } = s.rowAnims[i];
+        if (clientY >= yTop && clientY <= yBase) return i;
+      }
+      return null;
+    }
+
+    function getApproachDistance(ts) {
+      if (arrowStart === 0) return 0;
+      return (ts - arrowStart) * (TIMING.arrowSpeed / 1000);
+    }
+
+    function getRaceDistance(ts) {
+      if (raceResumeStart === 0) return 0;
+      return (ts - raceResumeStart) * (TIMING.arrowSpeed / 1000);
+    }
+
+    function laneRenderDist(s, i, approachDist, raceDist) {
+      const reveal = phase === 'reveal';
+      const segments =
+        reveal && i !== s.winnerLane ? s.straightPaths[i] : s.arrowPaths[i];
+      const len = pathLength(segments);
+      const finishDist = Math.min(s.finishDistances[i], len);
+      const pauseDist = s.pauseDistances[i];
+
+      if (reveal) return len;
+      if (phase === 'quiz') return Math.min(pauseDist, finishDist);
+      if (phase === 'race') return Math.min(pauseDist + raceDist, finishDist);
+
+      const d = Math.min(approachDist, finishDist);
+      return distCappedAtX(segments, d, s.pauseX);
+    }
+
+    // ── setup timeline ──────────────────────────────────────────────────────
+
+    function computeSetupTimeline(s) {
+      const mergeStart = Math.max(TIMING.lines, TIMING.points);
+      return {
+        mergeStart,
+        mergeSteps: s.mergeSteps,
+        total: mergeStart + s.mergeSteps * s.mergeStepMs,
+      };
+    }
+
+    function getSetupState(elapsed, s, timeline) {
+      if (elapsed < timeline.mergeStart) {
+        return {
+          phase: 'intro',
+          lineAlpha: Math.min(1, elapsed / TIMING.lines),
+          pointAlpha: Math.min(1, elapsed / TIMING.points),
+        };
+      }
+
+      const mergeEnd = timeline.mergeStart + timeline.mergeSteps * s.mergeStepMs;
+      if (elapsed >= mergeEnd) {
+        return { phase: 'done', allPoints: true, done: true };
+      }
+
+      const local = elapsed - timeline.mergeStart;
+      const stepIdx = Math.min(
+        Math.floor(local / s.mergeStepMs),
+        s.mergeSteps - 1
+      );
+      return { phase: 'merge', stepIdx, allPoints: true };
+    }
+
+    function getVisibleTriangles(s, state) {
+      if (state.phase === 'intro') return [];
+
+      const stepIdx =
+        state.phase === 'merge'
+          ? state.stepIdx
+          : s.mergeSteps - 1;
+      const groups = s.rowAnims[0].steps[stepIdx];
+
+      const tris = [];
+      for (const row of s.rowAnims) {
+        tris.push(...groupsToTriangles(groups, row.yBase, row.yTop, s.baseXs));
+      }
+      return tris;
+    }
+
+    // ── drawing ───────────────────────────────────────────────────────────────
+
+    function setupCanvas(s) {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = s.width * dpr;
+      canvas.height = s.height * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function drawParallelLines(width, lines, alpha = 1) {
+      ctx.strokeStyle = `rgba(0, 0, 0, ${0.08 * alpha})`;
+      ctx.lineWidth = 1;
+      for (const line of lines) {
+        ctx.beginPath();
+        ctx.moveTo(0, line.y);
+        ctx.lineTo(width, line.y);
+        ctx.stroke();
+      }
+    }
+
+    function drawPoints(lines, pointAlpha, usedFilter) {
+      ctx.fillStyle = `rgba(0, 0, 0, ${0.25 * pointAlpha})`;
+      for (const line of lines) {
+        const used = usedFilter ? usedFilter(line.y) : null;
+        for (const x of line.xs) {
+          if (used && !used.has(x)) continue;
+          ctx.beginPath();
+          ctx.arc(x, line.y, 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    function drawTriangle(tri, fill) {
+      const { xLeft, xRight, yBase, yTop } = tri;
+      ctx.beginPath();
+      ctx.moveTo(xLeft, yBase);
+      ctx.lineTo(xRight, yBase);
+      ctx.lineTo(xRight, yTop);
+      ctx.closePath();
+      if (fill) {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.08)';
+        ctx.fill();
+      }
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    function drawOpenArrowhead(x, y, angle, size = 10) {
+      const wing = Math.PI / 7;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(
+        x - size * Math.cos(angle - wing),
+        y - size * Math.sin(angle - wing)
+      );
+      ctx.moveTo(x, y);
+      ctx.lineTo(
+        x - size * Math.cos(angle + wing),
+        y - size * Math.sin(angle + wing)
+      );
+      ctx.stroke();
+    }
+
+    function getUsedPointsOnLine(triangles, y) {
+      const used = new Set();
+      for (const tri of triangles) {
+        if (tri.yBase === y) {
+          used.add(tri.xLeft);
+          used.add(tri.xRight);
+        }
+        if (tri.yTop === y) {
+          used.add(tri.xRight);
+        }
+      }
+      return used;
+    }
+
+    function renderSetup(s, state) {
+      const { width, lines, finalTriangles } = s;
+      const lineAlpha = state.lineAlpha ?? 1;
+      const pointAlpha = state.pointAlpha ?? 1;
+      const showAllPoints = state.allPoints ?? state.phase === 'intro';
+
+      const triangles =
+        state.phase === 'done' ? finalTriangles : getVisibleTriangles(s, state);
+
+      drawParallelLines(width, lines, lineAlpha);
+
+      if (pointAlpha > 0) {
+        drawPoints(
+          lines,
+          pointAlpha,
+          showAllPoints ? null : (y) => getUsedPointsOnLine(triangles, y)
+        );
+      }
+
+      for (const tri of triangles) {
+        drawTriangle(tri, true);
+      }
+    }
+
+    function laneColor(laneIdx) {
+      if (laneIdx === selectedLane) return COLOR_SELECTED;
+      if (phase === 'quiz' && laneIdx === hoveredLane) return COLOR_HOVER;
+      return COLOR_ARROW;
+    }
+
+    function drawPauseLine(s) {
+      const yTop = s.lines[0].y;
+      const yBottom = s.lines[s.lines.length - 1].y;
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(s.pauseX, yTop);
+      ctx.lineTo(s.pauseX, yBottom);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawQuestion(s) {
+      const yTop = s.lines[0].y;
+      const yBottom = s.lines[s.lines.length - 1].y;
+      const midY = (yTop + yBottom) / 2;
+      const x = s.pauseX + (s.width - s.pauseX) / 2;
+      const fontSize = Math.min(22, Math.max(14, s.width * 0.02));
+      const lineHeight = fontSize * 1.4;
+
+      ctx.save();
+      ctx.fillStyle = '#000';
+      ctx.font = `500 ${fontSize}px system-ui, -apple-system, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Which arrow will', x, midY - lineHeight / 2);
+      ctx.fillText('reach the end first?', x, midY + lineHeight / 2);
+      ctx.restore();
+    }
+
+    function drawPlacements(s) {
+      const fontSize = Math.min(20, Math.max(14, s.pauseX * 0.07));
+      const labelX = s.pauseX * 0.5;
+
+      ctx.save();
+      ctx.font = `400 ${fontSize}px system-ui, -apple-system, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#000';
+
+      for (let i = 0; i < s.rowAnims.length; i++) {
+        const { yTop, yBase } = s.rowAnims[i];
+        const rank = s.placements[i];
+        if (!rank) continue;
+        ctx.fillText(placeLabel(rank), labelX, (yTop + yBase) / 2);
+      }
+      ctx.restore();
+    }
+
+    function renderArrows(s, approachDist, raceDist) {
+      ctx.lineWidth = 1;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      for (let i = 0; i < s.arrowPaths.length; i++) {
+        const localDist = laneRenderDist(s, i, approachDist, raceDist);
+        if (localDist <= 0) continue;
+
+        const reveal = phase === 'reveal';
+        const segments =
+          reveal && i !== s.winnerLane ? s.straightPaths[i] : s.arrowPaths[i];
+
+        ctx.strokeStyle = laneColor(i);
+
+        const pts = trailPoints(segments, localDist);
+        if (pts.length >= 2) {
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let j = 1; j < pts.length; j++) {
+            ctx.lineTo(pts[j].x, pts[j].y);
+          }
+          ctx.stroke();
+        }
+
+        const head = pointOnPath(segments, localDist);
+        drawOpenArrowhead(head.x, head.y, head.angle);
+      }
+    }
+
+    // ── animation loop ────────────────────────────────────────────────────────
+
+    function animateFrame(ts) {
+      if (animStart === null) animStart = ts;
+
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, scene.width, scene.height);
+
+      if (phase === 'setup') {
+        const timeline = computeSetupTimeline(scene);
+        const elapsed = setupSkipRequested ? timeline.total : ts - animStart;
+        const state = getSetupState(elapsed, scene, timeline);
+
+        renderSetup(scene, state);
+
+        if (setupSkipRequested || state.phase === 'done') {
+          phase = 'arrows';
+          arrowStart = ts;
+          setupSkipRequested = false;
+          renderArrows(scene, 0, 0);
+        }
+      } else if (phase === 'arrows') {
+        if (arrowStart === 0) arrowStart = ts;
+        let approachDist = getApproachDistance(ts);
+        if (approachDist >= scene.maxPauseDist) {
+          approachDist = scene.maxPauseDist;
+          phase = 'quiz';
+          quizDist = scene.maxPauseDist;
+          canvas.style.cursor = 'pointer';
+        }
+        drawPauseLine(scene);
+        renderArrows(scene, approachDist, 0);
+      } else if (phase === 'quiz') {
+        drawPauseLine(scene);
+        renderArrows(scene, quizDist, 0);
+        drawQuestion(scene);
+      } else if (phase === 'race') {
+        if (pendingRaceResume) {
+          raceResumeStart = ts;
+          pendingRaceResume = false;
+        }
+        const raceDist = getRaceDistance(ts);
+        const raceDone = raceDist >= scene.maxRaceDist;
+
+        if (raceDone) {
+          phase = 'reveal';
+          canvas.style.cursor = 'default';
+        }
+
+        renderArrows(scene, quizDist, raceDone ? scene.maxRaceDist : raceDist);
+        if (raceDone) drawPlacements(scene);
+      } else if (phase === 'reveal') {
+        renderArrows(scene, 0, scene.maxRaceDist);
+        drawPlacements(scene);
+      }
+
+      animId = requestAnimationFrame(animateFrame);
+    }
+
+    function restart() {
+      if (animId) cancelAnimationFrame(animId);
+      scene = buildScene();
+      setupCanvas(scene);
+      phase = 'arrows';
+      animStart = null;
+      arrowStart = 0;
+      raceResumeStart = 0;
+      pendingRaceResume = false;
+      hoveredLane = null;
+      selectedLane = null;
+      quizDist = 0;
+      setupSkipRequested = false;
+      canvas.style.cursor = 'default';
+      animId = requestAnimationFrame(animateFrame);
+    }
+
+    function pickLane(lane) {
+      if (phase !== 'quiz' || lane === null) return;
+      selectedLane = lane;
+      phase = 'race';
+      pendingRaceResume = true;
+    }
+
+    function updateHover(clientY) {
+      if (phase !== 'quiz') {
+        hoveredLane = null;
+        return;
+      }
+      hoveredLane = laneAtY(clientY, scene);
+    }
+
+    function skipSetup() {
+      if (phase !== 'setup') return;
+      setupSkipRequested = true;
+    }
+
+    function start() {
+      requestAnimationFrame(restart);
+    }
+
+    if (document.readyState === 'complete') start();
+    else window.addEventListener('load', start);
+
+    canvas.addEventListener('mousemove', (e) => updateHover(e.clientY));
+
+    canvas.addEventListener('mouseleave', () => {
+      hoveredLane = null;
+    });
+
+    canvas.addEventListener('click', (e) => {
+      if (phase === 'setup') skipSetup();
+      else if (phase === 'quiz') pickLane(laneAtY(e.clientY, scene));
+    });
+
+    canvas.addEventListener('touchstart', (e) => {
+      if (phase !== 'quiz') return;
+      e.preventDefault();
+      updateHover(e.touches[0].clientY);
+    }, { passive: false });
+
+    canvas.addEventListener('touchmove', (e) => {
+      if (phase !== 'quiz') return;
+      e.preventDefault();
+      updateHover(e.touches[0].clientY);
+    }, { passive: false });
+
+    canvas.addEventListener('touchend', (e) => {
+      if (phase !== 'quiz') return;
+      e.preventDefault();
+      if (hoveredLane !== null) pickLane(hoveredLane);
+    }, { passive: false });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (phase === 'setup') skipSetup();
+      } else if (e.code === 'KeyR') {
+        e.preventDefault();
+        restart();
+      }
+    });
+
+    window.addEventListener('resize', restart);
+  </script>
+</body>
+</html>
